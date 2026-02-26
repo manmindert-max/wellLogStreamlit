@@ -3,6 +3,8 @@ from __future__ import annotations
 import io
 import platform
 import sys
+import zipfile
+import json
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -14,7 +16,21 @@ import streamlit as st
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
+from welllogsai.benchmarks.arps_fit import (
+    ArpsParams,
+    fit_arps_params_ls,
+    fit_arps_params_regularized_ls,
+    forecast_arps,
+    mae,
+    rmse,
+)
 from welllogsai.data.synthetic import SyntheticDataset, generate_synthetic_dataset
+from welllogsai.economics.npv import EconomicsConfig, compute_cashflows, compute_npv_per_well
+from welllogsai.experiment.splits import make_train_val_split
+from welllogsai.physics.arps import arps_rate_np
+from welllogsai.train.trainer import TrainConfig, train_cnn_param_model
+from welllogsai.uncertainty.mc_dropout import predict_params_mc_dropout
+from welllogsai.uncertainty.quantiles import interval_coverage
 
 
 def _dataset_to_params_df(ds: SyntheticDataset) -> pd.DataFrame:
@@ -76,11 +92,86 @@ def _npz_bytes(ds: SyntheticDataset) -> bytes:
     return buf.getvalue()
 
 
+def _json_bytes(obj: object) -> bytes:
+    return json.dumps(obj, indent=2, sort_keys=True).encode("utf-8")
+
+
+def _normalizer_npz_bytes(normalizer: object) -> bytes:
+    # normalizer is welllogsai.train.torch_data.Normalizer
+    buf = io.BytesIO()
+    np.savez_compressed(
+        buf,
+        curve_names=np.array(normalizer.curve_names, dtype=object),
+        mean=normalizer.mean,
+        std=normalizer.std,
+    )
+    return buf.getvalue()
+
+
+def _model_state_bytes(model: object) -> bytes:
+    import torch
+
+    buf = io.BytesIO()
+    torch.save(model.state_dict(), buf)
+    return buf.getvalue()
+
+
+def _predictions_npz_bytes(
+    *,
+    eval_idx: np.ndarray,
+    q_true: np.ndarray,
+    q_arps: np.ndarray | None,
+    q_prior: np.ndarray | None,
+    q_hybrid: np.ndarray | None,
+    prior_params: np.ndarray | None,
+) -> bytes:
+    buf = io.BytesIO()
+    payload: dict[str, object] = {"eval_idx": eval_idx, "q_true": q_true}
+    if q_arps is not None:
+        payload["q_arps"] = q_arps
+    if q_prior is not None:
+        payload["q_prior"] = q_prior
+    if q_hybrid is not None:
+        payload["q_hybrid"] = q_hybrid
+    if prior_params is not None:
+        payload["prior_params"] = prior_params
+    np.savez_compressed(buf, **payload)
+    return buf.getvalue()
+
+
+def _uncertainty_npz_bytes(
+    *,
+    eval_idx: np.ndarray,
+    q_p10: np.ndarray,
+    q_p50: np.ndarray,
+    q_p90: np.ndarray,
+    n_mc: int,
+) -> bytes:
+    buf = io.BytesIO()
+    np.savez_compressed(
+        buf,
+        eval_idx=np.asarray(eval_idx, dtype=np.int64),
+        n_mc=np.array(int(n_mc), dtype=np.int64),
+        q_p10=q_p10,
+        q_p50=q_p50,
+        q_p90=q_p90,
+    )
+    return buf.getvalue()
+
+
+def _zip_run_bundle(files: dict[str, bytes]) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for name, data in files.items():
+            zf.writestr(name, data)
+    return buf.getvalue()
+
+
 def main() -> None:
     st.set_page_config(page_title="WellLogsAIStreamlit", layout="wide")
 
     st.title("WellLogsAIStreamlit")
-    st.caption("Synthetic demo UI (Step 2B) — generate logs + decline params + multi-stream rates.")
+    st.caption("Synthetic demo — generate well logs, benchmark Arps vs AI, and download run artifacts.")
 
     with st.sidebar:
         st.header("Run Info")
@@ -88,7 +179,9 @@ def main() -> None:
         st.write(f"Python: `{platform.python_version()}`")
         st.write(f"OS: `{platform.platform()}`")
 
-    tab_synth, tab_about = st.tabs(["Demo / Synthetic", "About"])
+    tab_synth, tab_bench, tab_unc, tab_econ, tab_about = st.tabs(
+        ["Demo / Synthetic", "Benchmark", "Uncertainty", "Economics", "About"]
+    )
 
     with tab_synth:
         st.subheader("Generate Synthetic Dataset")
@@ -199,17 +292,703 @@ def main() -> None:
                 use_container_width=True,
             )
 
+    with tab_bench:
+        st.subheader("Benchmarks")
+        ds: SyntheticDataset | None = st.session_state.get("synthetic_ds")
+        if ds is None:
+            st.info("Generate a synthetic dataset in the Demo / Synthetic tab first.")
+        else:
+            st.markdown(
+                """
+                Compare:
+                - **Arps baseline**: fit decline parameters on the history window, forecast the future.
+                - **AI prior**: predict decline parameters from logs only (no history fit).
+                - **AI hybrid**: Arps fit on history, regularized toward the AI prior via **λ**.
+                """
+            )
+
+            c0, c1, c2, c3 = st.columns(4)
+            with c0:
+                history_months = st.number_input(
+                    "History months",
+                    min_value=6,
+                    max_value=int(ds.t.size - 1),
+                    value=24,
+                    step=6,
+                )
+            with c1:
+                max_wells = st.number_input(
+                    "Wells to evaluate",
+                    min_value=5,
+                    max_value=int(ds.well_id.size),
+                    value=min(50, int(ds.well_id.size)),
+                    step=25,
+                )
+            with c2:
+                epochs = st.number_input("AI epochs", min_value=1, max_value=200, value=25, step=5)
+            with c3:
+                lambda_reg = st.number_input(
+                    "Hybrid λ (prior weight)", min_value=0.0, max_value=50.0, value=1.0, step=0.5
+                )
+
+            c4, c5 = st.columns(2)
+            with c4:
+                use_holdout = st.checkbox("Use holdout wells (recommended)", value=True)
+            with c5:
+                train_frac = st.slider("Train fraction", min_value=0.5, max_value=0.95, value=0.8, step=0.05)
+
+            run_arps = st.button("Run Arps baseline (history fit)", use_container_width=True)
+            run_ai = st.button("Train AI (logs→params) + run hybrid", type="primary", use_container_width=True)
+
+            h = int(history_months)
+            n_eval = int(max_wells)
+            t = ds.t
+
+            # Shared split/eval index across methods
+            split_seed = 7
+            if use_holdout:
+                train_idx, val_idx = make_train_val_split(n=int(ds.well_id.size), train_frac=float(train_frac), seed=split_seed)
+                eval_idx = val_idx[:n_eval]
+            else:
+                train_idx = np.arange(int(ds.well_id.size), dtype=np.int64)
+                eval_idx = np.arange(n_eval, dtype=np.int64)
+                val_idx = eval_idx
+
+            if run_arps:
+                h = int(history_months)
+                rows = []
+
+                preds = np.zeros((eval_idx.size, len(ds.stream_names), t.size), dtype=np.float32)
+
+                progress = st.progress(0)
+                total = max(1, int(eval_idx.size) * len(ds.stream_names))
+                done = 0
+
+                for j, i in enumerate(eval_idx.tolist()):
+                    for s in range(len(ds.stream_names)):
+                        q_obs = ds.q[i, s, :]
+                        params = fit_arps_params_ls(t[:h], q_obs[:h])
+                        q_hat = forecast_arps(t, params)
+                        preds[j, s, :] = q_hat
+
+                        rows.append(
+                            {
+                                "well_id": ds.well_id[i],
+                                "stream": ds.stream_names[s],
+                                "rmse": rmse(q_obs[h:], q_hat[h:]),
+                                "mae": mae(q_obs[h:], q_hat[h:]),
+                            }
+                        )
+                        done += 1
+                        progress.progress(min(done / total, 1.0))
+
+                st.session_state["arps_baseline"] = {
+                    "history_months": h,
+                    "eval_idx": eval_idx,
+                    "train_idx": train_idx,
+                    "val_idx": val_idx,
+                    "preds": preds,
+                    "metrics": pd.DataFrame(rows),
+                }
+                st.success("Arps baseline complete.")
+
+            if run_ai:
+                with st.spinner("Training AI model (CNN logs→(qi,Di,b))..."):
+                    out = train_cnn_param_model(
+                        ds,
+                        train_idx=train_idx,
+                        val_idx=val_idx,
+                        config=TrainConfig(epochs=int(epochs), batch_size=32, lr=1e-3, device="cpu"),
+                    )
+                    model = out["model"]
+                    normalizer = out["normalizer"]
+
+                # Predict prior params for evaluated wells
+                import torch
+
+                model.eval()
+                with torch.no_grad():
+                    x = torch.from_numpy(normalizer.transform(ds.curves[eval_idx])).to(dtype=torch.float32)
+                    prior_params = model(x).cpu().numpy().astype(np.float32)  # (n_eval,S,3)
+
+                # Prior-only forecast (no history)
+                q_prior = arps_rate_np(t, prior_params[:, :, 0], prior_params[:, :, 1], prior_params[:, :, 2])
+
+                q_hybrid = np.zeros((eval_idx.size, len(ds.stream_names), t.size), dtype=np.float32)
+                rows = []
+                progress = st.progress(0)
+                total = max(1, int(eval_idx.size) * len(ds.stream_names))
+                done = 0
+                for j, i in enumerate(eval_idx.tolist()):
+                    for s in range(len(ds.stream_names)):
+                        q_obs = ds.q[i, s, :]
+                        p = ArpsParams(
+                            qi=float(prior_params[j, s, 0]),
+                            di=float(prior_params[j, s, 1]),
+                            b=float(prior_params[j, s, 2]),
+                        )
+                        ph = fit_arps_params_regularized_ls(t[:h], q_obs[:h], prior=p, lambda_reg=float(lambda_reg))
+                        q_hat = forecast_arps(t, ph)
+                        q_hybrid[j, s, :] = q_hat
+
+                        rows.append(
+                            {
+                                "well_id": ds.well_id[i],
+                                "stream": ds.stream_names[s],
+                                "rmse_prior": rmse(q_obs[h:], q_prior[j, s, h:]),
+                                "mae_prior": mae(q_obs[h:], q_prior[j, s, h:]),
+                                "rmse_hybrid": rmse(q_obs[h:], q_hat[h:]),
+                                "mae_hybrid": mae(q_obs[h:], q_hat[h:]),
+                            }
+                        )
+                        done += 1
+                        progress.progress(min(done / total, 1.0))
+
+                st.session_state["ai_baseline"] = {
+                    "history_months": h,
+                    "eval_idx": eval_idx,
+                    "train_idx": train_idx,
+                    "val_idx": val_idx,
+                    "prior_params": prior_params,
+                    "q_prior": q_prior,
+                    "q_hybrid": q_hybrid,
+                    "metrics": pd.DataFrame(rows),
+                    "model": model,
+                    "normalizer": normalizer,
+                }
+                st.success("AI prior + hybrid baseline complete.")
+
+            result = st.session_state.get("arps_baseline")
+            if result is not None:
+                metrics_df: pd.DataFrame = result["metrics"]
+                st.subheader("Forecast Metrics (forecast window only)")
+                st.dataframe(
+                    metrics_df.groupby("stream")[["rmse", "mae"]].agg(["mean", "median"]),
+                    use_container_width=True,
+                )
+                st.download_button(
+                    "Download Arps metrics CSV",
+                    data=metrics_df.to_csv(index=False).encode("utf-8"),
+                    file_name="arps_metrics.csv",
+                    mime="text/csv",
+                    use_container_width=True,
+                )
+
+            ai_result = st.session_state.get("ai_baseline")
+            if ai_result is not None:
+                st.subheader("AI Prior + Hybrid Metrics (forecast window only)")
+                m: pd.DataFrame = ai_result["metrics"]
+                st.dataframe(
+                    m.groupby("stream")[["rmse_prior", "mae_prior", "rmse_hybrid", "mae_hybrid"]].agg(
+                        ["mean", "median"]
+                    ),
+                    use_container_width=True,
+                )
+                st.download_button(
+                    "Download AI/Hybrid metrics CSV",
+                    data=m.to_csv(index=False).encode("utf-8"),
+                    file_name="ai_hybrid_metrics.csv",
+                    mime="text/csv",
+                    use_container_width=True,
+                )
+
+                if result is not None:
+                    st.subheader("Arps vs AI (Prior/Hybrid) — Direct Comparison")
+
+                    arps_m = result["metrics"].copy()
+                    arps_m = arps_m.rename(columns={"rmse": "rmse_arps", "mae": "mae_arps"})
+                    comp = m.merge(arps_m, on=["well_id", "stream"], how="inner")
+
+                    dropped = int(m.shape[0] - comp.shape[0])
+                    if dropped > 0:
+                        st.warning(
+                            f"Comparison uses the intersection of evaluated wells/streams (dropped {dropped} rows). "
+                            "For a full comparison, run Arps and AI/Hybrid with the same holdout settings."
+                        )
+
+                    comp["rmse_hybrid_minus_arps"] = comp["rmse_hybrid"] - comp["rmse_arps"]
+                    comp["mae_hybrid_minus_arps"] = comp["mae_hybrid"] - comp["mae_arps"]
+                    comp["rmse_hybrid_minus_prior"] = comp["rmse_hybrid"] - comp["rmse_prior"]
+                    comp["mae_hybrid_minus_prior"] = comp["mae_hybrid"] - comp["mae_prior"]
+
+                    st.download_button(
+                        "Download comparison CSV",
+                        data=comp.to_csv(index=False).encode("utf-8"),
+                        file_name="comparison_metrics.csv",
+                        mime="text/csv",
+                        use_container_width=True,
+                    )
+
+                    st.markdown("**Negative deltas mean improvement** (e.g., `rmse_hybrid_minus_arps < 0`).")
+                    st.dataframe(
+                        comp.groupby("stream")[
+                            [
+                                "rmse_arps",
+                                "rmse_prior",
+                                "rmse_hybrid",
+                                "rmse_hybrid_minus_arps",
+                                "rmse_hybrid_minus_prior",
+                            ]
+                        ].agg(["mean", "median"]),
+                        use_container_width=True,
+                    )
+
+                    streams = list(ds.stream_names)
+                    fig, axes = plt.subplots(1, len(streams), figsize=(5 * len(streams), 4), sharey=True)
+                    if len(streams) == 1:
+                        axes = [axes]
+                    for ax, stream in zip(axes, streams, strict=False):
+                        sub = comp[comp["stream"] == stream]
+                        data = [sub["rmse_arps"].values, sub["rmse_prior"].values, sub["rmse_hybrid"].values]
+                        ax.boxplot(data, tick_labels=["Arps", "AI prior", "AI hybrid"], showfliers=False)
+                        ax.set_title(f"{stream} RMSE")
+                        ax.grid(True, alpha=0.25)
+                    axes[0].set_ylabel("RMSE (forecast window)")
+                    fig.tight_layout()
+                    st.pyplot(fig, clear_figure=True, use_container_width=True)
+
+                st.subheader("Run Bundle")
+                include_weights = st.checkbox("Include model weights in ZIP", value=False)
+                include_unc = st.checkbox("Include uncertainty outputs in ZIP (if available)", value=True)
+
+                # Build a bundle that can be used outside Streamlit
+                cfg = {
+                    "generated_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    "n_wells": int(ds.well_id.size),
+                    "months": int(ds.t.size),
+                    "depth_samples": int(ds.depth_md.size),
+                    "seed": 7,
+                    "split_seed": 7,
+                    "use_holdout": bool(use_holdout),
+                    "train_frac": float(train_frac),
+                    "history_months": int(ai_result["history_months"]),
+                    "epochs": int(epochs),
+                    "lambda_reg": float(lambda_reg),
+                }
+                split = {
+                    "train_idx": np.asarray(ai_result["train_idx"]).astype(int).tolist(),
+                    "val_idx": np.asarray(ai_result["val_idx"]).astype(int).tolist(),
+                    "eval_idx": np.asarray(ai_result["eval_idx"]).astype(int).tolist(),
+                }
+
+                # Save the latest comparison if available
+                bundle_files: dict[str, bytes] = {
+                    "config.json": _json_bytes(cfg),
+                    "split.json": _json_bytes(split),
+                    "ai_hybrid_metrics.csv": m.to_csv(index=False).encode("utf-8"),
+                }
+                if result is not None:
+                    bundle_files["arps_metrics.csv"] = result["metrics"].to_csv(index=False).encode("utf-8")
+
+                # Predictions for eval wells
+                q_true = ds.q[ai_result["eval_idx"]]
+                bundle_files["predictions.npz"] = _predictions_npz_bytes(
+                    eval_idx=np.asarray(ai_result["eval_idx"], dtype=np.int64),
+                    q_true=q_true,
+                    q_arps=(result["preds"] if result is not None else None),
+                    q_prior=ai_result["q_prior"],
+                    q_hybrid=ai_result["q_hybrid"],
+                    prior_params=ai_result["prior_params"],
+                )
+
+                # Add normalizer and (optional) model weights
+                bundle_files["normalizer.npz"] = _normalizer_npz_bytes(ai_result["normalizer"])
+                if include_weights:
+                    bundle_files["model_state.pt"] = _model_state_bytes(ai_result["model"])
+
+                if include_unc:
+                    unc = st.session_state.get("uncertainty")
+                    if unc is not None and np.array_equal(
+                        np.asarray(unc.get("eval_idx")), np.asarray(ai_result["eval_idx"])
+                    ):
+                        bundle_files["uncertainty_quantiles.npz"] = _uncertainty_npz_bytes(
+                            eval_idx=np.asarray(unc["eval_idx"], dtype=np.int64),
+                            q_p10=unc["q_p10"],
+                            q_p50=unc["q_p50"],
+                            q_p90=unc["q_p90"],
+                            n_mc=int(unc["n_mc"]),
+                        )
+                        # also include coverage
+                        cover_rows = []
+                        hh = int(unc.get("history_months", int(ai_result["history_months"])))
+                        eval_idx_arr = np.asarray(ai_result["eval_idx"], dtype=np.int64)
+                        for s, stream in enumerate(ds.stream_names):
+                            y = ds.q[eval_idx_arr, s, :]
+                            lo = unc["q_p10"][:, s, :]
+                            hi = unc["q_p90"][:, s, :]
+                            cover_rows.append(
+                                {
+                                    "stream": stream,
+                                    "coverage_all": interval_coverage(y, lo, hi),
+                                    "coverage_forecast": interval_coverage(y[:, hh:], lo[:, hh:], hi[:, hh:]),
+                                }
+                            )
+                        cover_df = pd.DataFrame(cover_rows)
+                        bundle_files["uncertainty_coverage.csv"] = cover_df.to_csv(index=False).encode("utf-8")
+                    else:
+                        st.info("Uncertainty outputs not found (or eval wells differ). Run the Uncertainty tab first.")
+
+                zip_bytes = _zip_run_bundle(bundle_files)
+                st.download_button(
+                    "Download run bundle ZIP",
+                    data=zip_bytes,
+                    file_name="run_bundle.zip",
+                    mime="application/zip",
+                    use_container_width=True,
+                )
+
+                st.subheader("Example Well Comparison")
+                well_options = ai_result["metrics"]["well_id"].unique().tolist()
+                wsel = st.selectbox("Well (evaluated subset)", options=well_options, index=0)
+                global_i = int(np.where(ds.well_id == wsel)[0][0])
+                eval_idx = ai_result["eval_idx"]
+                j = int(np.where(eval_idx == global_i)[0][0])
+                h = int(ai_result["history_months"])
+
+                fig, ax = plt.subplots(figsize=(10, 4))
+                for s, name in enumerate(ds.stream_names):
+                    ax.plot(ds.t, ds.q[global_i, s, :], label=f"{name} true", linewidth=2.0)
+                    if result is not None:
+                        arps_eval_idx = result.get("eval_idx")
+                        if arps_eval_idx is not None and global_i in set(arps_eval_idx.tolist()):
+                            jj = int(np.where(arps_eval_idx == global_i)[0][0])
+                            ax.plot(
+                                ds.t,
+                                result["preds"][jj, s, :],
+                                linestyle="--",
+                                label=f"{name} arps",
+                                linewidth=1.6,
+                            )
+                    if ai_result is not None:
+                        ax.plot(
+                            ds.t,
+                            ai_result["q_prior"][j, s, :],
+                            linestyle=":",
+                            label=f"{name} ai-prior",
+                            linewidth=1.6,
+                        )
+                        ax.plot(
+                            ds.t,
+                            ai_result["q_hybrid"][j, s, :],
+                            linestyle="-.",
+                            label=f"{name} ai-hybrid",
+                            linewidth=1.6,
+                        )
+                ax.axvline(h, color="k", alpha=0.25)
+                ax.set_xlabel("Month")
+                ax.set_ylabel("Rate")
+                ax.set_title(f"Arps fit on first {h} months (vertical line)")
+                ax.grid(True, alpha=0.3)
+                ax.legend(ncol=2)
+                fig.tight_layout()
+                st.pyplot(fig, clear_figure=True, use_container_width=True)
+
+    with tab_econ:
+        st.subheader("Economics (EUR / NPV)")
+        ds: SyntheticDataset | None = st.session_state.get("synthetic_ds")
+        ai_result = st.session_state.get("ai_baseline")
+        arps_result = st.session_state.get("arps_baseline")
+
+        if ds is None:
+            st.info("Generate a synthetic dataset in the Demo / Synthetic tab first.")
+            st.stop()
+        if ai_result is None:
+            st.info("Run the AI prior + hybrid benchmark first (Benchmark tab) to populate predictions.")
+            st.stop()
+
+        st.markdown("Compute NPV on the evaluated wells for **true**, **Arps**, **AI prior**, and **AI hybrid**.")
+
+        c0, c1, c2 = st.columns(3)
+        with c0:
+            price_oil = st.number_input("Oil price", value=70.0, step=5.0)
+            cost_oil = st.number_input("Oil variable cost", value=8.0, step=1.0)
+        with c1:
+            price_gas = st.number_input("Gas price", value=3.0, step=0.25)
+            cost_gas = st.number_input("Gas variable cost", value=1.0, step=0.25)
+        with c2:
+            cost_water = st.number_input("Water handling cost", value=2.0, step=0.25)
+            fixed_opex = st.number_input("Fixed OPEX ($/mo)", value=15000.0, step=1000.0)
+
+        c3, c4, c5 = st.columns(3)
+        with c3:
+            capex = st.number_input("Upfront CAPEX ($)", value=5_000_000.0, step=250_000.0)
+        with c4:
+            discount = st.number_input("Discount rate (annual)", value=0.10, step=0.01, format="%.2f")
+        with c5:
+            dt_months = st.number_input("dt (months)", value=1.0, step=0.5)
+
+        cfg = EconomicsConfig(
+            price_oil=float(price_oil),
+            price_gas=float(price_gas),
+            price_water=0.0,
+            cost_oil=float(cost_oil),
+            cost_gas=float(cost_gas),
+            cost_water=float(cost_water),
+            fixed_opex_monthly=float(fixed_opex),
+            capex_upfront=float(capex),
+            discount_rate_annual=float(discount),
+            dt_months=float(dt_months),
+        )
+
+        eval_idx = np.asarray(ai_result["eval_idx"], dtype=np.int64)
+        wells = ds.well_id[eval_idx]
+
+        q_true = ds.q[eval_idx]
+        q_prior = ai_result["q_prior"]
+        q_hybrid = ai_result["q_hybrid"]
+
+        q_arps = None
+        if arps_result is not None:
+            arps_eval_idx = np.asarray(arps_result.get("eval_idx", []), dtype=np.int64)
+            if arps_eval_idx.size == eval_idx.size and np.all(arps_eval_idx == eval_idx):
+                q_arps = arps_result["preds"]
+            else:
+                st.info("Run Arps baseline with the same holdout settings to include Arps in economics comparisons.")
+
+        npv_true = compute_npv_per_well(q_true, cfg)
+        npv_prior = compute_npv_per_well(q_prior, cfg)
+        npv_hybrid = compute_npv_per_well(q_hybrid, cfg)
+        npv_arps = compute_npv_per_well(q_arps, cfg) if q_arps is not None else None
+
+        # EUR (discrete sum); synthetic units
+        eur_true = (q_true.sum(axis=-1) * np.float32(cfg.dt_months)).sum(axis=-1)
+        eur_prior = (q_prior.sum(axis=-1) * np.float32(cfg.dt_months)).sum(axis=-1)
+        eur_hybrid = (q_hybrid.sum(axis=-1) * np.float32(cfg.dt_months)).sum(axis=-1)
+        eur_arps = (q_arps.sum(axis=-1) * np.float32(cfg.dt_months)).sum(axis=-1) if q_arps is not None else None
+
+        df = pd.DataFrame(
+            {
+                "well_id": wells,
+                "eur_true_total": eur_true,
+                "eur_ai_prior_total": eur_prior,
+                "eur_ai_hybrid_total": eur_hybrid,
+                "npv_true": npv_true,
+                "npv_ai_prior": npv_prior,
+                "npv_ai_hybrid": npv_hybrid,
+            }
+        )
+        if npv_arps is not None:
+            df["npv_arps"] = npv_arps
+        if eur_arps is not None:
+            df["eur_arps_total"] = eur_arps
+
+        st.subheader("NPV Summary")
+        st.dataframe(df.describe(), use_container_width=True)
+
+        st.download_button(
+            "Download NPV CSV",
+            data=df.to_csv(index=False).encode("utf-8"),
+            file_name="npv_results.csv",
+            mime="text/csv",
+            use_container_width=True,
+        )
+
+        st.subheader("NPV Scatter (Hybrid vs True)")
+        fig, ax = plt.subplots(figsize=(7, 5))
+        ax.scatter(df["npv_true"], df["npv_ai_hybrid"], alpha=0.7, s=18)
+        mn = float(np.nanmin([df["npv_true"].min(), df["npv_ai_hybrid"].min()]))
+        mx = float(np.nanmax([df["npv_true"].max(), df["npv_ai_hybrid"].max()]))
+        ax.plot([mn, mx], [mn, mx], color="k", alpha=0.3)
+        ax.set_xlabel("True NPV")
+        ax.set_ylabel("Hybrid NPV")
+        ax.grid(True, alpha=0.25)
+        fig.tight_layout()
+        st.pyplot(fig, clear_figure=True, use_container_width=False)
+
+        st.subheader("NPV Error Distribution")
+        fig3, ax3 = plt.subplots(figsize=(10, 4))
+        ax3.hist((df["npv_ai_prior"] - df["npv_true"]).values, bins=30, alpha=0.5, label="AI prior - true")
+        ax3.hist((df["npv_ai_hybrid"] - df["npv_true"]).values, bins=30, alpha=0.5, label="AI hybrid - true")
+        if "npv_arps" in df.columns:
+            ax3.hist((df["npv_arps"] - df["npv_true"]).values, bins=30, alpha=0.5, label="Arps - true")
+        ax3.axvline(0, color="k", alpha=0.3)
+        ax3.set_xlabel("NPV error ($)")
+        ax3.set_ylabel("Count")
+        ax3.grid(True, alpha=0.25)
+        ax3.legend()
+        fig3.tight_layout()
+        st.pyplot(fig3, clear_figure=True, use_container_width=True)
+
+        st.subheader("Cashflow Example")
+        wsel = st.selectbox("Well (evaluated)", options=df["well_id"].tolist(), index=0, key="econ_well")
+        j = int(np.where(wells == wsel)[0][0])
+        cf_true = compute_cashflows(q_true[j : j + 1], cfg)[0]
+        cf_h = compute_cashflows(q_hybrid[j : j + 1], cfg)[0]
+        fig2, ax2 = plt.subplots(figsize=(10, 3.5))
+        ax2.plot(ds.t, cf_true, label="true cashflow", linewidth=2.0)
+        ax2.plot(ds.t, cf_h, label="hybrid cashflow", linestyle="-.", linewidth=1.8)
+        ax2.axhline(0, color="k", alpha=0.2)
+        ax2.set_xlabel("Month")
+        ax2.set_ylabel("Cashflow ($)")
+        ax2.grid(True, alpha=0.25)
+        ax2.legend()
+        fig2.tight_layout()
+        st.pyplot(fig2, clear_figure=True, use_container_width=True)
+
     with tab_about:
-        st.subheader("Next Steps")
+        st.subheader("Status")
         st.markdown(
             """
-            - Step 3: Implement Arps physics layer (NumPy + Torch) + tests
-            - Step 4: Implement traditional Arps fitting baseline (SciPy) + benchmark metrics/plots
-            - Then: Train the ML model to predict (qi, Di, b) from logs (Step 5)
+            Implemented:
+            - Synthetic dataset generation (logs + multi-stream rates)
+            - Arps baseline fitting + forecast plots/metrics
+            - AI prior + hybrid (regularized) fitting
+            - Holdout-well evaluation + downloadable run bundles
+            - Economics tab (EUR/NPV) for evaluated wells
+            """
+        )
+
+        st.subheader("Next Up")
+        st.markdown(
+            """
+            - Add **uncertainty** (P10/P50/P90 via MC dropout) + calibration plots
+            - Add **real data ingestion** (LAS + production CSV) with QC and normalization
+            - Improve AI model (sequence mode, spatial features) and add ablations
             """
         )
         st.subheader("Project Context")
-        st.write("Source of truth: `CONTEXT.md`.")
+        st.write("Source of truth (in repo): `CONTEXT.md`.")
+
+    with tab_unc:
+        st.subheader("Uncertainty (MC Dropout)")
+        ds: SyntheticDataset | None = st.session_state.get("synthetic_ds")
+        ai_result = st.session_state.get("ai_baseline")
+        if ds is None:
+            st.info("Generate a synthetic dataset in the Demo / Synthetic tab first.")
+            st.stop()
+        if ai_result is None:
+            st.info("Run the AI prior + hybrid benchmark first (Benchmark tab) to train a model.")
+            st.stop()
+
+        st.markdown(
+            """
+            This tab uses **MC Dropout** to produce a distribution over predicted decline parameters,
+            then converts each sample to a production forecast via the Arps layer.
+            """
+        )
+
+        c0, c1, c2 = st.columns(3)
+        with c0:
+            n_mc = st.number_input("MC samples", min_value=10, max_value=500, value=100, step=10)
+        with c1:
+            batch_size = st.number_input("Batch size", min_value=8, max_value=512, value=64, step=8)
+        with c2:
+            show_all_streams = st.checkbox("Show all streams", value=True)
+
+        run_unc = st.button("Run MC Dropout", type="primary", use_container_width=True)
+
+        if run_unc:
+            eval_idx = np.asarray(ai_result["eval_idx"], dtype=np.int64)
+            model = ai_result["model"]
+            normalizer = ai_result["normalizer"]
+
+            with st.spinner("Sampling parameter distributions..."):
+                mc = predict_params_mc_dropout(
+                    model,
+                    normalizer,
+                    ds.curves[eval_idx],
+                    n_samples=int(n_mc),
+                    batch_size=int(batch_size),
+                    device="cpu",
+                )
+
+            # Forecast samples (K,E,S,T)
+            t = ds.t
+            K = mc.params_samples.shape[0]
+            E = mc.params_samples.shape[1]
+            S = mc.params_samples.shape[2]
+            q_samp = np.zeros((K, E, S, t.size), dtype=np.float32)
+            for k in range(K):
+                p = mc.params_samples[k]
+                q_samp[k] = arps_rate_np(t, p[:, :, 0], p[:, :, 1], p[:, :, 2])
+
+            q_p10 = np.quantile(q_samp, 0.10, axis=0).astype(np.float32)
+            q_p50 = np.quantile(q_samp, 0.50, axis=0).astype(np.float32)
+            q_p90 = np.quantile(q_samp, 0.90, axis=0).astype(np.float32)
+
+            st.session_state["uncertainty"] = {
+                "eval_idx": eval_idx,
+                "n_mc": int(n_mc),
+                "q_p10": q_p10,
+                "q_p50": q_p50,
+                "q_p90": q_p90,
+                "history_months": int(ai_result["history_months"]),
+            }
+            st.success("Uncertainty run complete.")
+
+        unc = st.session_state.get("uncertainty")
+        if unc is None:
+            st.info("Click Run MC Dropout.")
+            st.stop()
+
+        eval_idx = unc["eval_idx"]
+        wells = ds.well_id[eval_idx]
+
+        st.subheader("Calibration (P10–P90 coverage)")
+        # coverage on full timeline and forecast-only
+        h = int(unc["history_months"])
+        cover_rows = []
+        for s, stream in enumerate(ds.stream_names):
+            y = ds.q[eval_idx, s, :]
+            lo = unc["q_p10"][:, s, :]
+            hi = unc["q_p90"][:, s, :]
+            cover_rows.append(
+                {
+                    "stream": stream,
+                    "coverage_all": interval_coverage(y, lo, hi),
+                    "coverage_forecast": interval_coverage(y[:, h:], lo[:, h:], hi[:, h:]),
+                }
+            )
+        cover_df = pd.DataFrame(cover_rows)
+        st.dataframe(cover_df, use_container_width=True)
+        st.download_button(
+            "Download coverage CSV",
+            data=cover_df.to_csv(index=False).encode("utf-8"),
+            file_name="uncertainty_coverage.csv",
+            mime="text/csv",
+            use_container_width=True,
+        )
+
+        st.subheader("Fan Chart (single well)")
+        wsel = st.selectbox("Well", options=wells.tolist(), index=0, key="unc_well")
+        j = int(np.where(wells == wsel)[0][0])
+
+        fig, ax = plt.subplots(figsize=(10, 4))
+        streams_to_plot = list(range(len(ds.stream_names))) if show_all_streams else [0]
+        for s in streams_to_plot:
+            stream = ds.stream_names[s]
+            ax.plot(ds.t, ds.q[eval_idx[j], s, :], label=f"{stream} true", linewidth=2.0)
+            ax.plot(ds.t, unc["q_p50"][j, s, :], label=f"{stream} p50", linewidth=1.8)
+            ax.fill_between(
+                ds.t,
+                unc["q_p10"][j, s, :],
+                unc["q_p90"][j, s, :],
+                alpha=0.18,
+                label=f"{stream} p10–p90",
+            )
+        ax.axvline(h, color="k", alpha=0.25)
+        ax.set_xlabel("Month")
+        ax.set_ylabel("Rate")
+        ax.set_title(f"MC Dropout fan chart (history line at {h} months)")
+        ax.grid(True, alpha=0.25)
+        ax.legend(ncol=2)
+        fig.tight_layout()
+        st.pyplot(fig, clear_figure=True, use_container_width=True)
+
+        st.subheader("Downloads")
+        st.download_button(
+            "Download uncertainty NPZ (P10/P50/P90)",
+            data=_uncertainty_npz_bytes(
+                eval_idx=eval_idx,
+                q_p10=unc["q_p10"],
+                q_p50=unc["q_p50"],
+                q_p90=unc["q_p90"],
+                n_mc=int(unc["n_mc"]),
+            ),
+            file_name="uncertainty_quantiles.npz",
+            mime="application/octet-stream",
+            use_container_width=True,
+        )
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@ pandas>=2.2
 matplotlib>=3.8
 scipy>=1.11
 scikit-learn>=1.4
+# LAS ingestion
+lasio>=0.32
 # Model stack (used in later steps)
 torch>=2.2
-

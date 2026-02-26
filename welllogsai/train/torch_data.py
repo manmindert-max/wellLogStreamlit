@@ -26,6 +26,8 @@ class Normalizer:
         x = (x - self.mean.reshape((1,) * (x.ndim - 2) + (-1, 1))) / (
             self.std.reshape((1,) * (x.ndim - 2) + (-1, 1)) + 1e-6
         )
+        # Replace missing values with 0 after normalization
+        x = np.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
         return x.astype(np.float32)
 
 
@@ -34,8 +36,8 @@ def make_normalizer(ds: SyntheticDataset) -> Normalizer:
     for i, name in enumerate(ds.curve_names):
         if name.upper() in {"RT", "ILD"}:
             x[:, i, :] = np.log10(np.clip(x[:, i, :], 1e-6, None))
-    mean = x.mean(axis=(0, 2))
-    std = x.std(axis=(0, 2)) + 1e-6
+    mean = np.nanmean(x, axis=(0, 2))
+    std = np.nanstd(x, axis=(0, 2)) + 1e-6
     return Normalizer(curve_names=ds.curve_names, mean=mean.astype(np.float32), std=std.astype(np.float32))
 
 
@@ -53,4 +55,3 @@ class TorchWellLogDataset(Dataset):
         x = self.normalizer.transform(self.ds.curves[i : i + 1])[0]  # (C,D)
         y = self.ds.decline_params[i]  # (S,3)
         return torch.from_numpy(x), torch.from_numpy(y.astype(np.float32))
-

@@ -5,6 +5,7 @@ import platform
 import sys
 import zipfile
 import json
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -16,6 +17,9 @@ import streamlit as st
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
+SHOW_INGEST_TAB = False
+SHOW_ABOUT_TAB = False
+
 from welllogsai.benchmarks.arps_fit import (
     ArpsParams,
     fit_arps_params_ls,
@@ -25,6 +29,9 @@ from welllogsai.benchmarks.arps_fit import (
     rmse,
 )
 from welllogsai.data.synthetic import SyntheticDataset, generate_synthetic_dataset
+from welllogsai.data.las_ingest import DEFAULT_CURVE_SYNONYMS, auto_map_curves, read_las_bytes, resample_to_grid
+from welllogsai.data.prod_ingest import align_prod_to_wells, guess_prod_columns, to_monthly_grid
+from welllogsai.data.ingest_types import IngestedDataset
 from welllogsai.economics.npv import EconomicsConfig, compute_cashflows, compute_npv_per_well
 from welllogsai.experiment.splits import make_train_val_split
 from welllogsai.physics.arps import arps_rate_np
@@ -179,24 +186,204 @@ def main() -> None:
         st.write(f"Python: `{platform.python_version()}`")
         st.write(f"OS: `{platform.platform()}`")
 
-    tab_synth, tab_bench, tab_unc, tab_econ, tab_about = st.tabs(
-        ["Demo / Synthetic", "Benchmark", "Uncertainty", "Economics", "About"]
-    )
+    tab_labels: list[str] = []
+    if SHOW_INGEST_TAB:
+        tab_labels.append("Ingest (LAS/CSV)")
+    tab_labels += ["Demo / Synthetic", "Benchmark", "Uncertainty", "Economics"]
+    if SHOW_ABOUT_TAB:
+        tab_labels.append("About")
+
+    tabs = st.tabs(tab_labels)
+    _ti = 0
+    tab_ingest = tabs[_ti] if SHOW_INGEST_TAB else None
+    if SHOW_INGEST_TAB:
+        _ti += 1
+    tab_synth = tabs[_ti]
+    tab_bench = tabs[_ti + 1]
+    tab_unc = tabs[_ti + 2]
+    tab_econ = tabs[_ti + 3]
+    tab_about = tabs[_ti + 4] if SHOW_ABOUT_TAB else None
+
+    if SHOW_INGEST_TAB and tab_ingest is not None:
+        st.subheader("Ingest Real Data (LAS logs + Production CSV)")
+        st.markdown(
+            """
+            Upload one or more LAS files to extract depth-indexed curves, then (optionally) upload a production CSV.
+            This is designed to work even if you don't know your exact schemas yet: it uses heuristics and lets you override.
+            """
+        )
+
+        las_files = st.file_uploader("LAS files", type=["las"], accept_multiple_files=True)
+        prod_file = st.file_uploader("Production CSV (optional)", type=["csv"], accept_multiple_files=False)
+
+        c0, c1, c2 = st.columns(3)
+        with c0:
+            depth_samples = st.number_input(
+                "Depth samples (D)",
+                min_value=64,
+                max_value=4096,
+                value=512,
+                step=64,
+                key="ing_depth_samples",
+            )
+        with c1:
+            depth_min = st.number_input("Depth min", value=0.0, step=50.0)
+        with c2:
+            depth_max = st.number_input("Depth max", value=3000.0, step=50.0)
+
+        st.subheader("Curve Mapping (auto-detected)")
+        target_curves = ["GR", "RT", "RHOB", "NPHI", "DT"]
+        mapped: dict[str, str | None] = {k: None for k in target_curves}
+        available_union: set[str] = set()
+
+        parsed = []
+        if las_files:
+            for f in las_files:
+                wid, depth, curves, available = read_las_bytes(f.getvalue(), filename_hint=f.name)
+                available_union.update(available)
+                parsed.append((wid, depth, curves, available))
+            mapped = auto_map_curves(sorted(available_union))
+
+        map_cols = st.columns(len(target_curves))
+        overrides: dict[str, str | None] = {}
+        available_list = ["(none)"] + sorted(available_union)
+        for i, tgt in enumerate(target_curves):
+            with map_cols[i]:
+                default = mapped.get(tgt)
+                default_ix = available_list.index(default) if default in available_list else 0
+                choice = st.selectbox(tgt, options=available_list, index=default_ix)
+                overrides[tgt] = None if choice == "(none)" else choice
+
+        interpret_volumes = st.checkbox("Production CSV values are volumes (sum monthly)", value=False)
+
+        if st.button("Build model-ready dataset", type="primary", use_container_width=True):
+            if not parsed:
+                st.error("Upload at least one LAS file.")
+            else:
+                depth_grid = np.linspace(float(depth_min), float(depth_max), int(depth_samples), dtype=np.float32)
+                curve_names = tuple(target_curves)
+                well_ids = []
+                curves_arr = []
+                qc_rows = []
+
+                for wid, depth, curves, available in parsed:
+                    well_ids.append(wid)
+                    cstack = []
+                    for tgt in target_curves:
+                        src = overrides.get(tgt)
+                        if src is None:
+                            c = np.full_like(depth_grid, np.nan, dtype=np.float32)
+                            present = False
+                        else:
+                            v = curves.get(src)
+                            if v is None:
+                                c = np.full_like(depth_grid, np.nan, dtype=np.float32)
+                                present = False
+                            else:
+                                c = resample_to_grid(depth, v, depth_grid)
+                                present = True
+                        cstack.append(c)
+                        qc_rows.append({"well_id": wid, "target_curve": tgt, "source_curve": src, "present": present})
+                    curves_arr.append(np.stack(cstack, axis=0))
+
+                well_id_arr = np.array(well_ids, dtype=object)
+                curves_np = np.stack(curves_arr, axis=0).astype(np.float32)
+
+                t = None
+                q = None
+                prod_cols_guess = None
+                if prod_file is not None:
+                    df = pd.read_csv(prod_file)
+                    prod_cols_guess = guess_prod_columns(df)
+                    t_m, per_well = to_monthly_grid(df, prod_cols_guess, interpret_as_volumes=bool(interpret_volumes))
+                    q = align_prod_to_wells(well_id_arr, t_m, per_well)
+                    t = t_m
+
+                ing = IngestedDataset(
+                    well_id=well_id_arr,
+                    depth_md=depth_grid,
+                    curve_names=curve_names,
+                    curves=curves_np,
+                    t=t,
+                    q=q,
+                )
+                st.session_state["ingested"] = {"dataset": ing, "qc": pd.DataFrame(qc_rows), "prod_cols": prod_cols_guess}
+                st.success("Ingest complete. See QC/preview below and export as NPZ.")
+
+        ing_state = st.session_state.get("ingested")
+        if ing_state is not None:
+            ing: IngestedDataset = ing_state["dataset"]
+            st.subheader("QC Report")
+            st.dataframe(ing_state["qc"], use_container_width=True)
+            if ing_state["prod_cols"] is not None:
+                st.subheader("Production CSV column guess")
+                st.write(ing_state["prod_cols"])
+
+            st.subheader("Preview")
+            wsel = st.selectbox("Well", options=ing.well_id.tolist(), index=0, key="ing_well")
+            i = int(np.where(ing.well_id == wsel)[0][0])
+            fig, ax = plt.subplots(figsize=(10, 5))
+            for c, name in enumerate(ing.curve_names):
+                ax.plot(ing.curves[i, c, :], ing.depth_md, label=name, linewidth=1.2)
+            ax.invert_yaxis()
+            ax.set_xlabel("Curve value")
+            ax.set_ylabel("Depth MD")
+            ax.set_title(f"Logs preview: {wsel}")
+            ax.grid(True, alpha=0.25)
+            ax.legend(ncol=min(5, len(ing.curve_names)))
+            fig.tight_layout()
+            st.pyplot(fig, clear_figure=True, use_container_width=True)
+
+            if ing.q is not None and ing.t is not None:
+                fig2, ax2 = plt.subplots(figsize=(10, 4))
+                for s, name in enumerate(ing.stream_names):
+                    ax2.plot(ing.t, ing.q[i, s, :], label=name, linewidth=2.0)
+                ax2.set_xlabel("Month index")
+                ax2.set_ylabel("Value")
+                ax2.set_title("Production preview (monthly grid)")
+                ax2.grid(True, alpha=0.25)
+                ax2.legend()
+                fig2.tight_layout()
+                st.pyplot(fig2, clear_figure=True, use_container_width=True)
+
+            st.subheader("Export")
+            export_payload = {
+                "well_id": ing.well_id,
+                "depth_md": ing.depth_md,
+                "curve_names": np.array(ing.curve_names, dtype=object),
+                "curves": ing.curves,
+            }
+            if ing.t is not None and ing.q is not None:
+                export_payload["t"] = ing.t
+                export_payload["q"] = ing.q
+                export_payload["stream_names"] = np.array(ing.stream_names, dtype=object)
+
+            buf = io.BytesIO()
+            np.savez_compressed(buf, **export_payload)
+            st.download_button(
+                "Download ingested dataset NPZ",
+                data=buf.getvalue(),
+                file_name="ingested_dataset.npz",
+                mime="application/octet-stream",
+                use_container_width=True,
+            )
 
     with tab_synth:
         st.subheader("Generate Synthetic Dataset")
 
         c0, c1, c2, c3 = st.columns(4)
         with c0:
-            n_wells = st.number_input("Wells (N)", min_value=5, max_value=5000, value=200, step=25)
+            n_wells = st.number_input("Wells (N)", min_value=5, max_value=5000, value=200, step=25, key="synth_n")
         with c1:
-            n_months = st.number_input("Months (T)", min_value=12, max_value=600, value=120, step=12)
+            n_months = st.number_input(
+                "Months (T)", min_value=12, max_value=600, value=120, step=12, key="synth_t"
+            )
         with c2:
             depth_samples = st.number_input(
-                "Depth samples (D)", min_value=64, max_value=4096, value=512, step=64
+                "Depth samples (D)", min_value=64, max_value=4096, value=512, step=64, key="synth_depth_samples"
             )
         with c3:
-            seed = st.number_input("Seed", min_value=0, max_value=2_000_000_000, value=7, step=1)
+            seed = st.number_input("Seed", min_value=0, max_value=2_000_000_000, value=7, step=1, key="synth_seed")
 
         b0, b1 = st.columns([1, 1])
         with b0:
@@ -219,85 +406,105 @@ def main() -> None:
         ds: SyntheticDataset | None = st.session_state.get("synthetic_ds")
         if ds is None:
             st.info("Click Generate to create a dataset.")
-            return
-
-        st.divider()
-        st.subheader("Summary")
-        st.write(
-            {
-                "wells": int(ds.well_id.size),
-                "curves": list(ds.curve_names),
-                "streams": list(ds.stream_names),
-                "curves_shape": list(ds.curves.shape),
-                "rates_shape": list(ds.q.shape),
-                "params_shape": list(ds.decline_params.shape),
-            }
-        )
-
-        params_df = _dataset_to_params_df(ds)
-        st.dataframe(params_df.head(25), use_container_width=True)
-
-        st.subheader("Parameter Stats")
-        param_cols = [c for c in params_df.columns if c.endswith(("_qi", "_Di", "_b"))]
-        st.dataframe(params_df[param_cols].describe().T, use_container_width=True)
-
-        st.subheader("Explore a Well")
-        selected_well = st.selectbox("Well", options=list(ds.well_id), index=0)
-        well_index = int(np.where(ds.well_id == selected_well)[0][0])
-
-        p0, p1 = st.columns(2)
-        with p0:
-            fig0 = _fig_logs(ds, well_index)
-            st.pyplot(fig0, clear_figure=True, use_container_width=True)
-        with p1:
-            fig1 = _fig_rates(ds, well_index)
-            st.pyplot(fig1, clear_figure=True, use_container_width=True)
-
-        st.subheader("Downloads")
-        d0, d1, d2 = st.columns(3)
-        with d0:
-            st.download_button(
-                "Download params CSV",
-                data=params_df.to_csv(index=False).encode("utf-8"),
-                file_name="synthetic_params.csv",
-                mime="text/csv",
-                use_container_width=True,
-            )
-        with d1:
-            st.download_button(
-                "Download dataset NPZ",
-                data=_npz_bytes(ds),
-                file_name="synthetic_dataset.npz",
-                mime="application/octet-stream",
-                use_container_width=True,
-            )
-        with d2:
-            combined = _fig_to_png_bytes(_fig_logs(ds, well_index))
-            st.download_button(
-                "Download logs PNG",
-                data=combined,
-                file_name=f"{selected_well}_logs.png",
-                mime="image/png",
-                use_container_width=True,
+        else:
+            st.divider()
+            st.subheader("Summary")
+            st.write(
+                {
+                    "wells": int(ds.well_id.size),
+                    "curves": list(ds.curve_names),
+                    "streams": list(ds.stream_names),
+                    "curves_shape": list(ds.curves.shape),
+                    "rates_shape": list(ds.q.shape),
+                    "params_shape": list(ds.decline_params.shape),
+                }
             )
 
-        d3, _, _ = st.columns(3)
-        with d3:
-            rates_png = _fig_to_png_bytes(_fig_rates(ds, well_index))
-            st.download_button(
-                "Download rates PNG",
-                data=rates_png,
-                file_name=f"{selected_well}_rates.png",
-                mime="image/png",
-                use_container_width=True,
-            )
+            params_df = _dataset_to_params_df(ds)
+            st.dataframe(params_df.head(25), use_container_width=True)
+
+            st.subheader("Parameter Stats")
+            param_cols = [c for c in params_df.columns if c.endswith(("_qi", "_Di", "_b"))]
+            st.dataframe(params_df[param_cols].describe().T, use_container_width=True)
+
+            st.subheader("Explore a Well")
+            selected_well = st.selectbox("Well", options=list(ds.well_id), index=0)
+            well_index = int(np.where(ds.well_id == selected_well)[0][0])
+
+            p0, p1 = st.columns(2)
+            with p0:
+                fig0 = _fig_logs(ds, well_index)
+                st.pyplot(fig0, clear_figure=True, use_container_width=True)
+            with p1:
+                fig1 = _fig_rates(ds, well_index)
+                st.pyplot(fig1, clear_figure=True, use_container_width=True)
+
+            st.subheader("Downloads")
+            d0, d1, d2 = st.columns(3)
+            with d0:
+                st.download_button(
+                    "Download params CSV",
+                    data=params_df.to_csv(index=False).encode("utf-8"),
+                    file_name="synthetic_params.csv",
+                    mime="text/csv",
+                    use_container_width=True,
+                )
+            with d1:
+                st.download_button(
+                    "Download dataset NPZ",
+                    data=_npz_bytes(ds),
+                    file_name="synthetic_dataset.npz",
+                    mime="application/octet-stream",
+                    use_container_width=True,
+                )
+            with d2:
+                combined = _fig_to_png_bytes(_fig_logs(ds, well_index))
+                st.download_button(
+                    "Download logs PNG",
+                    data=combined,
+                    file_name=f"{selected_well}_logs.png",
+                    mime="image/png",
+                    use_container_width=True,
+                )
+
+            d3, _, _ = st.columns(3)
+            with d3:
+                rates_png = _fig_to_png_bytes(_fig_rates(ds, well_index))
+                st.download_button(
+                    "Download rates PNG",
+                    data=rates_png,
+                    file_name=f"{selected_well}_rates.png",
+                    mime="image/png",
+                    use_container_width=True,
+                )
 
     with tab_bench:
         st.subheader("Benchmarks")
-        ds: SyntheticDataset | None = st.session_state.get("synthetic_ds")
-        if ds is None:
-            st.info("Generate a synthetic dataset in the Demo / Synthetic tab first.")
+        synth_ds: SyntheticDataset | None = st.session_state.get("synthetic_ds")
+        ing_state = st.session_state.get("ingested")
+        ing_ds: IngestedDataset | None = ing_state["dataset"] if isinstance(ing_state, dict) else None
+
+        sources: list[str] = []
+        if synth_ds is not None:
+            sources.append("Synthetic")
+        if ing_ds is not None and ing_ds.t is not None and ing_ds.q is not None:
+            sources.append("Ingested")
+        if ing_ds is not None and (ing_ds.t is None or ing_ds.q is None):
+            st.caption("Ingested logs are loaded, but production is missing; benchmark requires production.")
+
+        if not sources:
+            st.info("Generate a synthetic dataset (Demo / Synthetic) or ingest LAS/CSV (Ingest tab) first.")
         else:
+            source = st.selectbox("Dataset source", options=sources, index=0, key="bench_dataset_source")
+            is_synth = source == "Synthetic"
+            ds: SyntheticDataset | IngestedDataset | None = synth_ds if is_synth else ing_ds
+
+            if ds is None:
+                st.info("Selected dataset is not available yet.")
+                # don't run the benchmark UI below
+                ds = None
+
+        if "ds" in locals() and ds is not None:
             st.markdown(
                 """
                 Compare:
@@ -306,6 +513,8 @@ def main() -> None:
                 - **AI hybrid**: Arps fit on history, regularized toward the AI prior via **λ**.
                 """
             )
+            if not is_synth:
+                st.info("AI prior/hybrid training is currently enabled for the synthetic dataset. Arps baseline works on ingested production if provided.")
 
             c0, c1, c2, c3 = st.columns(4)
             with c0:
@@ -338,7 +547,12 @@ def main() -> None:
                 train_frac = st.slider("Train fraction", min_value=0.5, max_value=0.95, value=0.8, step=0.05)
 
             run_arps = st.button("Run Arps baseline (history fit)", use_container_width=True)
-            run_ai = st.button("Train AI (logs→params) + run hybrid", type="primary", use_container_width=True)
+            run_ai = st.button(
+                "Train AI (logs→params) + run hybrid",
+                type="primary",
+                use_container_width=True,
+                disabled=not is_synth,
+            )
 
             h = int(history_months)
             n_eval = int(max_wells)
@@ -355,6 +569,7 @@ def main() -> None:
                 val_idx = eval_idx
 
             if run_arps:
+                started = time.perf_counter()
                 h = int(history_months)
                 rows = []
 
@@ -389,10 +604,20 @@ def main() -> None:
                     "val_idx": val_idx,
                     "preds": preds,
                     "metrics": pd.DataFrame(rows),
+                    "meta": {
+                        "method": "arps_fit",
+                        "device": "cpu",
+                        "split_seed": int(split_seed),
+                        "train_frac": float(train_frac) if use_holdout else 1.0,
+                        "history_months": int(h),
+                        "n_eval": int(eval_idx.size),
+                        "runtime_sec": float(time.perf_counter() - started),
+                    },
                 }
                 st.success("Arps baseline complete.")
 
             if run_ai:
+                started = time.perf_counter()
                 with st.spinner("Training AI model (CNN logs→(qi,Di,b))..."):
                     out = train_cnn_param_model(
                         ds,
@@ -455,11 +680,25 @@ def main() -> None:
                     "metrics": pd.DataFrame(rows),
                     "model": model,
                     "normalizer": normalizer,
+                    "meta": {
+                        "method": "ai_prior_and_hybrid",
+                        "device": "cpu",
+                        "split_seed": int(split_seed),
+                        "train_frac": float(train_frac) if use_holdout else 1.0,
+                        "history_months": int(h),
+                        "epochs": int(epochs),
+                        "lambda_reg": float(lambda_reg),
+                        "n_eval": int(eval_idx.size),
+                        "runtime_sec": float(time.perf_counter() - started),
+                    },
                 }
                 st.success("AI prior + hybrid baseline complete.")
 
             result = st.session_state.get("arps_baseline")
             if result is not None:
+                meta = result.get("meta")
+                if meta is not None:
+                    st.caption(f"Run meta: `{meta}`")
                 metrics_df: pd.DataFrame = result["metrics"]
                 st.subheader("Forecast Metrics (forecast window only)")
                 st.dataframe(
@@ -473,9 +712,80 @@ def main() -> None:
                     mime="text/csv",
                     use_container_width=True,
                 )
+                st.subheader("Arps Run Bundle")
+                include_ingested_npz = st.checkbox(
+                    "Include ingested dataset NPZ (if using ingested)",
+                    value=False,
+                    key="arps_bundle_include_ingested",
+                )
+                cfg = {
+                    "generated_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    "method": "arps_fit",
+                    "device": "cpu",
+                    "history_months": int(result["history_months"]),
+                    "split_seed": int(meta.get("split_seed", 7)) if meta else 7,
+                    "train_frac": float(meta.get("train_frac", 1.0)) if meta else 1.0,
+                    "n_eval": int(np.asarray(result["eval_idx"]).size),
+                    "runtime_sec": float(meta.get("runtime_sec")) if meta else None,
+                }
+                split = {
+                    "train_idx": np.asarray(result.get("train_idx", []), dtype=np.int64).astype(int).tolist(),
+                    "val_idx": np.asarray(result.get("val_idx", []), dtype=np.int64).astype(int).tolist(),
+                    "eval_idx": np.asarray(result["eval_idx"], dtype=np.int64).astype(int).tolist(),
+                }
+                eval_idx_arr = np.asarray(result["eval_idx"], dtype=np.int64)
+                q_true = ds.q[eval_idx_arr] if getattr(ds, "q", None) is not None else None
+                if q_true is None:
+                    st.info("No production array available for this dataset; bundle will omit q_true.")
+                    q_true = np.zeros_like(result["preds"], dtype=np.float32)
+
+                bundle_files: dict[str, bytes] = {
+                    "config.json": _json_bytes(cfg),
+                    "split.json": _json_bytes(split),
+                    "arps_metrics.csv": metrics_df.to_csv(index=False).encode("utf-8"),
+                    "predictions.npz": _predictions_npz_bytes(
+                        eval_idx=eval_idx_arr,
+                        q_true=q_true,
+                        q_arps=result["preds"],
+                        q_prior=None,
+                        q_hybrid=None,
+                        prior_params=None,
+                    ),
+                }
+
+                # Optionally include ingested dataset export if present
+                if include_ingested_npz:
+                    ing_state = st.session_state.get("ingested")
+                    ing_ds = ing_state["dataset"] if isinstance(ing_state, dict) else None
+                    if ing_ds is not None and ing_ds.t is not None and ing_ds.q is not None:
+                        buf = io.BytesIO()
+                        export_payload = {
+                            "well_id": ing_ds.well_id,
+                            "depth_md": ing_ds.depth_md,
+                            "curve_names": np.array(ing_ds.curve_names, dtype=object),
+                            "curves": ing_ds.curves,
+                            "t": ing_ds.t,
+                            "q": ing_ds.q,
+                            "stream_names": np.array(ing_ds.stream_names, dtype=object),
+                        }
+                        np.savez_compressed(buf, **export_payload)
+                        bundle_files["ingested_dataset.npz"] = buf.getvalue()
+                    else:
+                        st.info("Ingested dataset with production not found in session.")
+
+                st.download_button(
+                    "Download Arps run bundle ZIP",
+                    data=_zip_run_bundle(bundle_files),
+                    file_name="arps_run_bundle.zip",
+                    mime="application/zip",
+                    use_container_width=True,
+                )
 
             ai_result = st.session_state.get("ai_baseline")
             if ai_result is not None:
+                meta = ai_result.get("meta")
+                if meta is not None:
+                    st.caption(f"Run meta: `{meta}`")
                 st.subheader("AI Prior + Hybrid Metrics (forecast window only)")
                 m: pd.DataFrame = ai_result["metrics"]
                 st.dataframe(
@@ -691,163 +1001,163 @@ def main() -> None:
 
         if ds is None:
             st.info("Generate a synthetic dataset in the Demo / Synthetic tab first.")
-            st.stop()
-        if ai_result is None:
+        elif ai_result is None:
             st.info("Run the AI prior + hybrid benchmark first (Benchmark tab) to populate predictions.")
-            st.stop()
+        else:
+            st.markdown("Compute NPV on the evaluated wells for **true**, **Arps**, **AI prior**, and **AI hybrid**.")
 
-        st.markdown("Compute NPV on the evaluated wells for **true**, **Arps**, **AI prior**, and **AI hybrid**.")
+            c0, c1, c2 = st.columns(3)
+            with c0:
+                price_oil = st.number_input("Oil price", value=70.0, step=5.0)
+                cost_oil = st.number_input("Oil variable cost", value=8.0, step=1.0)
+            with c1:
+                price_gas = st.number_input("Gas price", value=3.0, step=0.25)
+                cost_gas = st.number_input("Gas variable cost", value=1.0, step=0.25)
+            with c2:
+                cost_water = st.number_input("Water handling cost", value=2.0, step=0.25)
+                fixed_opex = st.number_input("Fixed OPEX ($/mo)", value=15000.0, step=1000.0)
 
-        c0, c1, c2 = st.columns(3)
-        with c0:
-            price_oil = st.number_input("Oil price", value=70.0, step=5.0)
-            cost_oil = st.number_input("Oil variable cost", value=8.0, step=1.0)
-        with c1:
-            price_gas = st.number_input("Gas price", value=3.0, step=0.25)
-            cost_gas = st.number_input("Gas variable cost", value=1.0, step=0.25)
-        with c2:
-            cost_water = st.number_input("Water handling cost", value=2.0, step=0.25)
-            fixed_opex = st.number_input("Fixed OPEX ($/mo)", value=15000.0, step=1000.0)
+            c3, c4, c5 = st.columns(3)
+            with c3:
+                capex = st.number_input("Upfront CAPEX ($)", value=5_000_000.0, step=250_000.0)
+            with c4:
+                discount = st.number_input("Discount rate (annual)", value=0.10, step=0.01, format="%.2f")
+            with c5:
+                dt_months = st.number_input("dt (months)", value=1.0, step=0.5)
 
-        c3, c4, c5 = st.columns(3)
-        with c3:
-            capex = st.number_input("Upfront CAPEX ($)", value=5_000_000.0, step=250_000.0)
-        with c4:
-            discount = st.number_input("Discount rate (annual)", value=0.10, step=0.01, format="%.2f")
-        with c5:
-            dt_months = st.number_input("dt (months)", value=1.0, step=0.5)
+            cfg = EconomicsConfig(
+                price_oil=float(price_oil),
+                price_gas=float(price_gas),
+                price_water=0.0,
+                cost_oil=float(cost_oil),
+                cost_gas=float(cost_gas),
+                cost_water=float(cost_water),
+                fixed_opex_monthly=float(fixed_opex),
+                capex_upfront=float(capex),
+                discount_rate_annual=float(discount),
+                dt_months=float(dt_months),
+            )
 
-        cfg = EconomicsConfig(
-            price_oil=float(price_oil),
-            price_gas=float(price_gas),
-            price_water=0.0,
-            cost_oil=float(cost_oil),
-            cost_gas=float(cost_gas),
-            cost_water=float(cost_water),
-            fixed_opex_monthly=float(fixed_opex),
-            capex_upfront=float(capex),
-            discount_rate_annual=float(discount),
-            dt_months=float(dt_months),
-        )
+            eval_idx = np.asarray(ai_result["eval_idx"], dtype=np.int64)
+            wells = ds.well_id[eval_idx]
 
-        eval_idx = np.asarray(ai_result["eval_idx"], dtype=np.int64)
-        wells = ds.well_id[eval_idx]
+            q_true = ds.q[eval_idx]
+            q_prior = ai_result["q_prior"]
+            q_hybrid = ai_result["q_hybrid"]
 
-        q_true = ds.q[eval_idx]
-        q_prior = ai_result["q_prior"]
-        q_hybrid = ai_result["q_hybrid"]
+            q_arps = None
+            if arps_result is not None:
+                arps_eval_idx = np.asarray(arps_result.get("eval_idx", []), dtype=np.int64)
+                if arps_eval_idx.size == eval_idx.size and np.all(arps_eval_idx == eval_idx):
+                    q_arps = arps_result["preds"]
+                else:
+                    st.info("Run Arps baseline with the same holdout settings to include Arps in economics comparisons.")
 
-        q_arps = None
-        if arps_result is not None:
-            arps_eval_idx = np.asarray(arps_result.get("eval_idx", []), dtype=np.int64)
-            if arps_eval_idx.size == eval_idx.size and np.all(arps_eval_idx == eval_idx):
-                q_arps = arps_result["preds"]
-            else:
-                st.info("Run Arps baseline with the same holdout settings to include Arps in economics comparisons.")
+            npv_true = compute_npv_per_well(q_true, cfg)
+            npv_prior = compute_npv_per_well(q_prior, cfg)
+            npv_hybrid = compute_npv_per_well(q_hybrid, cfg)
+            npv_arps = compute_npv_per_well(q_arps, cfg) if q_arps is not None else None
 
-        npv_true = compute_npv_per_well(q_true, cfg)
-        npv_prior = compute_npv_per_well(q_prior, cfg)
-        npv_hybrid = compute_npv_per_well(q_hybrid, cfg)
-        npv_arps = compute_npv_per_well(q_arps, cfg) if q_arps is not None else None
+            # EUR (discrete sum); synthetic units
+            eur_true = (q_true.sum(axis=-1) * np.float32(cfg.dt_months)).sum(axis=-1)
+            eur_prior = (q_prior.sum(axis=-1) * np.float32(cfg.dt_months)).sum(axis=-1)
+            eur_hybrid = (q_hybrid.sum(axis=-1) * np.float32(cfg.dt_months)).sum(axis=-1)
+            eur_arps = (q_arps.sum(axis=-1) * np.float32(cfg.dt_months)).sum(axis=-1) if q_arps is not None else None
 
-        # EUR (discrete sum); synthetic units
-        eur_true = (q_true.sum(axis=-1) * np.float32(cfg.dt_months)).sum(axis=-1)
-        eur_prior = (q_prior.sum(axis=-1) * np.float32(cfg.dt_months)).sum(axis=-1)
-        eur_hybrid = (q_hybrid.sum(axis=-1) * np.float32(cfg.dt_months)).sum(axis=-1)
-        eur_arps = (q_arps.sum(axis=-1) * np.float32(cfg.dt_months)).sum(axis=-1) if q_arps is not None else None
+            df = pd.DataFrame(
+                {
+                    "well_id": wells,
+                    "eur_true_total": eur_true,
+                    "eur_ai_prior_total": eur_prior,
+                    "eur_ai_hybrid_total": eur_hybrid,
+                    "npv_true": npv_true,
+                    "npv_ai_prior": npv_prior,
+                    "npv_ai_hybrid": npv_hybrid,
+                }
+            )
+            if npv_arps is not None:
+                df["npv_arps"] = npv_arps
+            if eur_arps is not None:
+                df["eur_arps_total"] = eur_arps
 
-        df = pd.DataFrame(
-            {
-                "well_id": wells,
-                "eur_true_total": eur_true,
-                "eur_ai_prior_total": eur_prior,
-                "eur_ai_hybrid_total": eur_hybrid,
-                "npv_true": npv_true,
-                "npv_ai_prior": npv_prior,
-                "npv_ai_hybrid": npv_hybrid,
-            }
-        )
-        if npv_arps is not None:
-            df["npv_arps"] = npv_arps
-        if eur_arps is not None:
-            df["eur_arps_total"] = eur_arps
+            st.subheader("NPV Summary")
+            st.dataframe(df.describe(), use_container_width=True)
 
-        st.subheader("NPV Summary")
-        st.dataframe(df.describe(), use_container_width=True)
+            st.download_button(
+                "Download NPV CSV",
+                data=df.to_csv(index=False).encode("utf-8"),
+                file_name="npv_results.csv",
+                mime="text/csv",
+                use_container_width=True,
+            )
 
-        st.download_button(
-            "Download NPV CSV",
-            data=df.to_csv(index=False).encode("utf-8"),
-            file_name="npv_results.csv",
-            mime="text/csv",
-            use_container_width=True,
-        )
+            st.subheader("NPV Scatter (Hybrid vs True)")
+            fig, ax = plt.subplots(figsize=(7, 5))
+            ax.scatter(df["npv_true"], df["npv_ai_hybrid"], alpha=0.7, s=18)
+            mn = float(np.nanmin([df["npv_true"].min(), df["npv_ai_hybrid"].min()]))
+            mx = float(np.nanmax([df["npv_true"].max(), df["npv_ai_hybrid"].max()]))
+            ax.plot([mn, mx], [mn, mx], color="k", alpha=0.3)
+            ax.set_xlabel("True NPV")
+            ax.set_ylabel("Hybrid NPV")
+            ax.grid(True, alpha=0.25)
+            fig.tight_layout()
+            st.pyplot(fig, clear_figure=True, use_container_width=False)
 
-        st.subheader("NPV Scatter (Hybrid vs True)")
-        fig, ax = plt.subplots(figsize=(7, 5))
-        ax.scatter(df["npv_true"], df["npv_ai_hybrid"], alpha=0.7, s=18)
-        mn = float(np.nanmin([df["npv_true"].min(), df["npv_ai_hybrid"].min()]))
-        mx = float(np.nanmax([df["npv_true"].max(), df["npv_ai_hybrid"].max()]))
-        ax.plot([mn, mx], [mn, mx], color="k", alpha=0.3)
-        ax.set_xlabel("True NPV")
-        ax.set_ylabel("Hybrid NPV")
-        ax.grid(True, alpha=0.25)
-        fig.tight_layout()
-        st.pyplot(fig, clear_figure=True, use_container_width=False)
+            st.subheader("NPV Error Distribution")
+            fig3, ax3 = plt.subplots(figsize=(10, 4))
+            ax3.hist((df["npv_ai_prior"] - df["npv_true"]).values, bins=30, alpha=0.5, label="AI prior - true")
+            ax3.hist((df["npv_ai_hybrid"] - df["npv_true"]).values, bins=30, alpha=0.5, label="AI hybrid - true")
+            if "npv_arps" in df.columns:
+                ax3.hist((df["npv_arps"] - df["npv_true"]).values, bins=30, alpha=0.5, label="Arps - true")
+            ax3.axvline(0, color="k", alpha=0.3)
+            ax3.set_xlabel("NPV error ($)")
+            ax3.set_ylabel("Count")
+            ax3.grid(True, alpha=0.25)
+            ax3.legend()
+            fig3.tight_layout()
+            st.pyplot(fig3, clear_figure=True, use_container_width=True)
 
-        st.subheader("NPV Error Distribution")
-        fig3, ax3 = plt.subplots(figsize=(10, 4))
-        ax3.hist((df["npv_ai_prior"] - df["npv_true"]).values, bins=30, alpha=0.5, label="AI prior - true")
-        ax3.hist((df["npv_ai_hybrid"] - df["npv_true"]).values, bins=30, alpha=0.5, label="AI hybrid - true")
-        if "npv_arps" in df.columns:
-            ax3.hist((df["npv_arps"] - df["npv_true"]).values, bins=30, alpha=0.5, label="Arps - true")
-        ax3.axvline(0, color="k", alpha=0.3)
-        ax3.set_xlabel("NPV error ($)")
-        ax3.set_ylabel("Count")
-        ax3.grid(True, alpha=0.25)
-        ax3.legend()
-        fig3.tight_layout()
-        st.pyplot(fig3, clear_figure=True, use_container_width=True)
+            st.subheader("Cashflow Example")
+            wsel = st.selectbox("Well (evaluated)", options=df["well_id"].tolist(), index=0, key="econ_well")
+            j = int(np.where(wells == wsel)[0][0])
+            cf_true = compute_cashflows(q_true[j : j + 1], cfg)[0]
+            cf_h = compute_cashflows(q_hybrid[j : j + 1], cfg)[0]
+            fig2, ax2 = plt.subplots(figsize=(10, 3.5))
+            ax2.plot(ds.t, cf_true, label="true cashflow", linewidth=2.0)
+            ax2.plot(ds.t, cf_h, label="hybrid cashflow", linestyle="-.", linewidth=1.8)
+            ax2.axhline(0, color="k", alpha=0.2)
+            ax2.set_xlabel("Month")
+            ax2.set_ylabel("Cashflow ($)")
+            ax2.grid(True, alpha=0.25)
+            ax2.legend()
+            fig2.tight_layout()
+            st.pyplot(fig2, clear_figure=True, use_container_width=True)
 
-        st.subheader("Cashflow Example")
-        wsel = st.selectbox("Well (evaluated)", options=df["well_id"].tolist(), index=0, key="econ_well")
-        j = int(np.where(wells == wsel)[0][0])
-        cf_true = compute_cashflows(q_true[j : j + 1], cfg)[0]
-        cf_h = compute_cashflows(q_hybrid[j : j + 1], cfg)[0]
-        fig2, ax2 = plt.subplots(figsize=(10, 3.5))
-        ax2.plot(ds.t, cf_true, label="true cashflow", linewidth=2.0)
-        ax2.plot(ds.t, cf_h, label="hybrid cashflow", linestyle="-.", linewidth=1.8)
-        ax2.axhline(0, color="k", alpha=0.2)
-        ax2.set_xlabel("Month")
-        ax2.set_ylabel("Cashflow ($)")
-        ax2.grid(True, alpha=0.25)
-        ax2.legend()
-        fig2.tight_layout()
-        st.pyplot(fig2, clear_figure=True, use_container_width=True)
+    if SHOW_ABOUT_TAB and tab_about is not None:
+        with tab_about:
+            st.subheader("Status")
+            st.markdown(
+                """
+                Implemented:
+                - Synthetic dataset generation (logs + multi-stream rates)
+                - Benchmarking: Arps baseline vs AI prior vs AI hybrid (synthetic)
+                - Holdout-well evaluation + downloadable run bundles (ZIP)
+                - Uncertainty: MC Dropout fan charts + coverage (synthetic)
+                - Economics: EUR/NPV comparisons (synthetic)
+                - Ingest: LAS logs + optional production CSV → model-ready NPZ
+                """
+            )
 
-    with tab_about:
-        st.subheader("Status")
-        st.markdown(
-            """
-            Implemented:
-            - Synthetic dataset generation (logs + multi-stream rates)
-            - Arps baseline fitting + forecast plots/metrics
-            - AI prior + hybrid (regularized) fitting
-            - Holdout-well evaluation + downloadable run bundles
-            - Economics tab (EUR/NPV) for evaluated wells
-            """
-        )
-
-        st.subheader("Next Up")
-        st.markdown(
-            """
-            - Add **uncertainty** (P10/P50/P90 via MC dropout) + calibration plots
-            - Add **real data ingestion** (LAS + production CSV) with QC and normalization
-            - Improve AI model (sequence mode, spatial features) and add ablations
-            """
-        )
-        st.subheader("Project Context")
-        st.write("Source of truth (in repo): `CONTEXT.md`.")
+            st.subheader("Next Up")
+            st.markdown(
+                """
+                - Run Arps baseline on ingested production data
+                - Wire ingested datasets into the benchmark export bundle (Arps-only)
+                - Improve AI training/eval once real schemas are confirmed
+                """
+            )
+            st.subheader("Project Context")
+            st.write("Source of truth (in repo): `CONTEXT.md`.")
 
     with tab_unc:
         st.subheader("Uncertainty (MC Dropout)")
@@ -855,140 +1165,149 @@ def main() -> None:
         ai_result = st.session_state.get("ai_baseline")
         if ds is None:
             st.info("Generate a synthetic dataset in the Demo / Synthetic tab first.")
-            st.stop()
-        if ai_result is None:
+        elif ai_result is None:
             st.info("Run the AI prior + hybrid benchmark first (Benchmark tab) to train a model.")
-            st.stop()
+        else:
+            st.markdown(
+                """
+                This tab uses **MC Dropout** to produce a distribution over predicted decline parameters,
+                then converts each sample to a production forecast via the Arps layer.
+                """
+            )
 
-        st.markdown(
-            """
-            This tab uses **MC Dropout** to produce a distribution over predicted decline parameters,
-            then converts each sample to a production forecast via the Arps layer.
-            """
-        )
+            c0, c1, c2 = st.columns(3)
+            with c0:
+                n_mc = st.number_input("MC samples", min_value=10, max_value=500, value=100, step=10)
+            with c1:
+                batch_size = st.number_input("Batch size", min_value=8, max_value=512, value=64, step=8)
+            with c2:
+                show_all_streams = st.checkbox("Show all streams", value=True)
 
-        c0, c1, c2 = st.columns(3)
-        with c0:
-            n_mc = st.number_input("MC samples", min_value=10, max_value=500, value=100, step=10)
-        with c1:
-            batch_size = st.number_input("Batch size", min_value=8, max_value=512, value=64, step=8)
-        with c2:
-            show_all_streams = st.checkbox("Show all streams", value=True)
+            run_unc = st.button("Run MC Dropout", type="primary", use_container_width=True)
 
-        run_unc = st.button("Run MC Dropout", type="primary", use_container_width=True)
+            if run_unc:
+                eval_idx = np.asarray(ai_result["eval_idx"], dtype=np.int64)
+                model = ai_result["model"]
+                normalizer = ai_result["normalizer"]
 
-        if run_unc:
-            eval_idx = np.asarray(ai_result["eval_idx"], dtype=np.int64)
-            model = ai_result["model"]
-            normalizer = ai_result["normalizer"]
+                started = time.perf_counter()
+                with st.spinner("Sampling parameter distributions..."):
+                    mc = predict_params_mc_dropout(
+                        model,
+                        normalizer,
+                        ds.curves[eval_idx],
+                        n_samples=int(n_mc),
+                        batch_size=int(batch_size),
+                        device="cpu",
+                    )
 
-            with st.spinner("Sampling parameter distributions..."):
-                mc = predict_params_mc_dropout(
-                    model,
-                    normalizer,
-                    ds.curves[eval_idx],
-                    n_samples=int(n_mc),
-                    batch_size=int(batch_size),
-                    device="cpu",
+                # Forecast samples (K,E,S,T)
+                t = ds.t
+                K = mc.params_samples.shape[0]
+                E = mc.params_samples.shape[1]
+                S = mc.params_samples.shape[2]
+                q_samp = np.zeros((K, E, S, t.size), dtype=np.float32)
+                for k in range(K):
+                    p = mc.params_samples[k]
+                    q_samp[k] = arps_rate_np(t, p[:, :, 0], p[:, :, 1], p[:, :, 2])
+
+                q_p10 = np.quantile(q_samp, 0.10, axis=0).astype(np.float32)
+                q_p50 = np.quantile(q_samp, 0.50, axis=0).astype(np.float32)
+                q_p90 = np.quantile(q_samp, 0.90, axis=0).astype(np.float32)
+
+                st.session_state["uncertainty"] = {
+                    "eval_idx": eval_idx,
+                    "n_mc": int(n_mc),
+                    "q_p10": q_p10,
+                    "q_p50": q_p50,
+                    "q_p90": q_p90,
+                    "history_months": int(ai_result["history_months"]),
+                    "meta": {
+                        "method": "mc_dropout",
+                        "device": "cpu",
+                        "n_mc": int(n_mc),
+                        "batch_size": int(batch_size),
+                        "runtime_sec": float(time.perf_counter() - started),
+                    },
+                }
+                st.success("Uncertainty run complete.")
+
+            unc = st.session_state.get("uncertainty")
+            if unc is None:
+                st.info("Click Run MC Dropout.")
+            else:
+                meta = unc.get("meta")
+                if meta is not None:
+                    st.caption(f"Run meta: `{meta}`")
+
+                eval_idx = unc["eval_idx"]
+                wells = ds.well_id[eval_idx]
+
+                st.subheader("Calibration (P10–P90 coverage)")
+                # coverage on full timeline and forecast-only
+                h = int(unc["history_months"])
+                cover_rows = []
+                for s, stream in enumerate(ds.stream_names):
+                    y = ds.q[eval_idx, s, :]
+                    lo = unc["q_p10"][:, s, :]
+                    hi = unc["q_p90"][:, s, :]
+                    cover_rows.append(
+                        {
+                            "stream": stream,
+                            "coverage_all": interval_coverage(y, lo, hi),
+                            "coverage_forecast": interval_coverage(y[:, h:], lo[:, h:], hi[:, h:]),
+                        }
+                    )
+                cover_df = pd.DataFrame(cover_rows)
+                st.dataframe(cover_df, use_container_width=True)
+                st.download_button(
+                    "Download coverage CSV",
+                    data=cover_df.to_csv(index=False).encode("utf-8"),
+                    file_name="uncertainty_coverage.csv",
+                    mime="text/csv",
+                    use_container_width=True,
                 )
 
-            # Forecast samples (K,E,S,T)
-            t = ds.t
-            K = mc.params_samples.shape[0]
-            E = mc.params_samples.shape[1]
-            S = mc.params_samples.shape[2]
-            q_samp = np.zeros((K, E, S, t.size), dtype=np.float32)
-            for k in range(K):
-                p = mc.params_samples[k]
-                q_samp[k] = arps_rate_np(t, p[:, :, 0], p[:, :, 1], p[:, :, 2])
+                st.subheader("Fan Chart (single well)")
+                wsel = st.selectbox("Well", options=wells.tolist(), index=0, key="unc_well")
+                j = int(np.where(wells == wsel)[0][0])
 
-            q_p10 = np.quantile(q_samp, 0.10, axis=0).astype(np.float32)
-            q_p50 = np.quantile(q_samp, 0.50, axis=0).astype(np.float32)
-            q_p90 = np.quantile(q_samp, 0.90, axis=0).astype(np.float32)
+                fig, ax = plt.subplots(figsize=(10, 4))
+                streams_to_plot = list(range(len(ds.stream_names))) if show_all_streams else [0]
+                for s in streams_to_plot:
+                    stream = ds.stream_names[s]
+                    ax.plot(ds.t, ds.q[eval_idx[j], s, :], label=f"{stream} true", linewidth=2.0)
+                    ax.plot(ds.t, unc["q_p50"][j, s, :], label=f"{stream} p50", linewidth=1.8)
+                    ax.fill_between(
+                        ds.t,
+                        unc["q_p10"][j, s, :],
+                        unc["q_p90"][j, s, :],
+                        alpha=0.18,
+                        label=f"{stream} p10–p90",
+                    )
+                ax.axvline(h, color="k", alpha=0.25)
+                ax.set_xlabel("Month")
+                ax.set_ylabel("Rate")
+                ax.set_title(f"MC Dropout fan chart (history line at {h} months)")
+                ax.grid(True, alpha=0.25)
+                ax.legend(ncol=2)
+                fig.tight_layout()
+                st.pyplot(fig, clear_figure=True, use_container_width=True)
 
-            st.session_state["uncertainty"] = {
-                "eval_idx": eval_idx,
-                "n_mc": int(n_mc),
-                "q_p10": q_p10,
-                "q_p50": q_p50,
-                "q_p90": q_p90,
-                "history_months": int(ai_result["history_months"]),
-            }
-            st.success("Uncertainty run complete.")
-
-        unc = st.session_state.get("uncertainty")
-        if unc is None:
-            st.info("Click Run MC Dropout.")
-            st.stop()
-
-        eval_idx = unc["eval_idx"]
-        wells = ds.well_id[eval_idx]
-
-        st.subheader("Calibration (P10–P90 coverage)")
-        # coverage on full timeline and forecast-only
-        h = int(unc["history_months"])
-        cover_rows = []
-        for s, stream in enumerate(ds.stream_names):
-            y = ds.q[eval_idx, s, :]
-            lo = unc["q_p10"][:, s, :]
-            hi = unc["q_p90"][:, s, :]
-            cover_rows.append(
-                {
-                    "stream": stream,
-                    "coverage_all": interval_coverage(y, lo, hi),
-                    "coverage_forecast": interval_coverage(y[:, h:], lo[:, h:], hi[:, h:]),
-                }
-            )
-        cover_df = pd.DataFrame(cover_rows)
-        st.dataframe(cover_df, use_container_width=True)
-        st.download_button(
-            "Download coverage CSV",
-            data=cover_df.to_csv(index=False).encode("utf-8"),
-            file_name="uncertainty_coverage.csv",
-            mime="text/csv",
-            use_container_width=True,
-        )
-
-        st.subheader("Fan Chart (single well)")
-        wsel = st.selectbox("Well", options=wells.tolist(), index=0, key="unc_well")
-        j = int(np.where(wells == wsel)[0][0])
-
-        fig, ax = plt.subplots(figsize=(10, 4))
-        streams_to_plot = list(range(len(ds.stream_names))) if show_all_streams else [0]
-        for s in streams_to_plot:
-            stream = ds.stream_names[s]
-            ax.plot(ds.t, ds.q[eval_idx[j], s, :], label=f"{stream} true", linewidth=2.0)
-            ax.plot(ds.t, unc["q_p50"][j, s, :], label=f"{stream} p50", linewidth=1.8)
-            ax.fill_between(
-                ds.t,
-                unc["q_p10"][j, s, :],
-                unc["q_p90"][j, s, :],
-                alpha=0.18,
-                label=f"{stream} p10–p90",
-            )
-        ax.axvline(h, color="k", alpha=0.25)
-        ax.set_xlabel("Month")
-        ax.set_ylabel("Rate")
-        ax.set_title(f"MC Dropout fan chart (history line at {h} months)")
-        ax.grid(True, alpha=0.25)
-        ax.legend(ncol=2)
-        fig.tight_layout()
-        st.pyplot(fig, clear_figure=True, use_container_width=True)
-
-        st.subheader("Downloads")
-        st.download_button(
-            "Download uncertainty NPZ (P10/P50/P90)",
-            data=_uncertainty_npz_bytes(
-                eval_idx=eval_idx,
-                q_p10=unc["q_p10"],
-                q_p50=unc["q_p50"],
-                q_p90=unc["q_p90"],
-                n_mc=int(unc["n_mc"]),
-            ),
-            file_name="uncertainty_quantiles.npz",
-            mime="application/octet-stream",
-            use_container_width=True,
-        )
+                st.subheader("Downloads")
+                st.download_button(
+                    "Download uncertainty NPZ (P10/P50/P90)",
+                    data=_uncertainty_npz_bytes(
+                        eval_idx=eval_idx,
+                        q_p10=unc["q_p10"],
+                        q_p50=unc["q_p50"],
+                        q_p90=unc["q_p90"],
+                        n_mc=int(unc["n_mc"]),
+                    ),
+                    file_name="uncertainty_quantiles.npz",
+                    mime="application/octet-stream",
+                    use_container_width=True,
+                )
 
 
 if __name__ == "__main__":

@@ -15,6 +15,8 @@ def interval_coverage(y_true: np.ndarray, lo: np.ndarray, hi: np.ndarray) -> flo
     y_true = np.asarray(y_true, dtype=np.float32)
     lo = np.asarray(lo, dtype=np.float32)
     hi = np.asarray(hi, dtype=np.float32)
-    inside = (y_true >= lo) & (y_true <= hi)
+    m = np.isfinite(y_true) & np.isfinite(lo) & np.isfinite(hi)
+    if m.sum() == 0:
+        return float("nan")
+    inside = (y_true[m] >= lo[m]) & (y_true[m] <= hi[m])
     return float(np.mean(inside))
-

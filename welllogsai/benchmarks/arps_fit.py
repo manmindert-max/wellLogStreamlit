@@ -41,6 +41,13 @@ def fit_arps_params_ls(
     if t.size != q_obs.size:
         raise ValueError("t and q_obs must have same length")
 
+    m = np.isfinite(t) & np.isfinite(q_obs)
+    t = t[m]
+    q_obs = q_obs[m]
+    if t.size < 6:
+        qi0 = float(np.nanmax(q_obs)) if q_obs.size else 1.0
+        return ArpsParams(qi=max(qi0, 1e-3), di=0.05, b=0.7)
+
     q_floor = np.float32(1e-3)
     q_obs_c = np.clip(q_obs, q_floor, None)
 
@@ -88,6 +95,12 @@ def fit_arps_params_regularized_ls(
         raise ValueError("t and q_obs must be 1D")
     if t.size != q_obs.size:
         raise ValueError("t and q_obs must have same length")
+
+    m = np.isfinite(t) & np.isfinite(q_obs)
+    t = t[m]
+    q_obs = q_obs[m]
+    if t.size < 6:
+        return prior
 
     q_floor = np.float32(1e-3)
     q_obs_c = np.clip(q_obs, q_floor, None)

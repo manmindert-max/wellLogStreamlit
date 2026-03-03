@@ -1,9 +1,9 @@
 from __future__ import annotations
 
+from dataclasses import asdict
 import io
 import platform
 import sys
-import zipfile
 import json
 import time
 from datetime import datetime, timezone
@@ -17,7 +17,7 @@ import streamlit as st
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
-SHOW_INGEST_TAB = False
+SHOW_INGEST_TAB = True
 SHOW_ABOUT_TAB = False
 
 from welllogsai.benchmarks.arps_fit import (
@@ -33,7 +33,12 @@ from welllogsai.data.las_ingest import DEFAULT_CURVE_SYNONYMS, auto_map_curves, 
 from welllogsai.data.prod_ingest import align_prod_to_wells, guess_prod_columns, to_monthly_grid
 from welllogsai.data.ingest_types import IngestedDataset
 from welllogsai.economics.npv import EconomicsConfig, compute_cashflows, compute_npv_per_well
+from welllogsai.experiment.eval import forecast_arps_fit
+from welllogsai.experiment.artifacts import zip_bytes_from_files
+from welllogsai.experiment.bundles import build_synthetic_run_bundle_files
 from welllogsai.experiment.splits import make_train_val_split
+from welllogsai.experiment.synthetic_runner import SyntheticBenchmarkConfig, run_synthetic_benchmark
+from welllogsai.experiment.tabular_baseline import TabularBaselineConfig
 from welllogsai.physics.arps import arps_rate_np
 from welllogsai.train.trainer import TrainConfig, train_cnn_param_model
 from welllogsai.uncertainty.mc_dropout import predict_params_mc_dropout
@@ -47,6 +52,42 @@ def _dataset_to_params_df(ds: SyntheticDataset) -> pd.DataFrame:
         data[f"{stream}_Di"] = ds.decline_params[:, s, 1]
         data[f"{stream}_b"] = ds.decline_params[:, s, 2]
     return pd.DataFrame(data)
+
+
+def _fit_decline_param_labels_from_production(
+    t: np.ndarray,
+    q: np.ndarray,
+    *,
+    min_points: int = 8,
+) -> np.ndarray:
+    """
+    Fit per-well per-stream Arps parameters from production and use them as pseudo-labels.
+
+    t: (T,)
+    q: (N,S,T)
+    returns decline_params: (N,S,3) in (qi, Di, b); NaNs where a fit is not possible.
+    """
+    t = np.asarray(t, dtype=np.float32).reshape(-1)
+    q = np.asarray(q, dtype=np.float32)
+    if q.ndim != 3:
+        raise ValueError("q must have shape (N,S,T)")
+    if q.shape[-1] != t.size:
+        raise ValueError("q last dimension must match t")
+
+    N = int(q.shape[0])
+    S = int(q.shape[1])
+    out = np.full((N, S, 3), np.nan, dtype=np.float32)
+    for i in range(N):
+        for s in range(S):
+            q_obs = q[i, s, :].reshape(-1)
+            m = np.isfinite(q_obs) & np.isfinite(t)
+            if int(m.sum()) < int(min_points):
+                continue
+            params = fit_arps_params_ls(t[m], q_obs[m])
+            out[i, s, 0] = np.float32(params.qi)
+            out[i, s, 1] = np.float32(params.di)
+            out[i, s, 2] = np.float32(params.b)
+    return out
 
 
 def _fig_logs(ds: SyntheticDataset, well_index: int) -> plt.Figure:
@@ -167,18 +208,14 @@ def _uncertainty_npz_bytes(
 
 
 def _zip_run_bundle(files: dict[str, bytes]) -> bytes:
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for name, data in files.items():
-            zf.writestr(name, data)
-    return buf.getvalue()
+    return zip_bytes_from_files(files)
 
 
 def main() -> None:
     st.set_page_config(page_title="WellLogsAIStreamlit", layout="wide")
 
     st.title("WellLogsAIStreamlit")
-    st.caption("Synthetic demo — generate well logs, benchmark Arps vs AI, and download run artifacts.")
+    st.caption("Synthetic demo - generate well logs, benchmark Arps vs AI, and download run artifacts.")
 
     with st.sidebar:
         st.header("Run Info")
@@ -205,168 +242,177 @@ def main() -> None:
     tab_about = tabs[_ti + 4] if SHOW_ABOUT_TAB else None
 
     if SHOW_INGEST_TAB and tab_ingest is not None:
-        st.subheader("Ingest Real Data (LAS logs + Production CSV)")
-        st.markdown(
-            """
-            Upload one or more LAS files to extract depth-indexed curves, then (optionally) upload a production CSV.
-            This is designed to work even if you don't know your exact schemas yet: it uses heuristics and lets you override.
-            """
-        )
-
-        las_files = st.file_uploader("LAS files", type=["las"], accept_multiple_files=True)
-        prod_file = st.file_uploader("Production CSV (optional)", type=["csv"], accept_multiple_files=False)
-
-        c0, c1, c2 = st.columns(3)
-        with c0:
-            depth_samples = st.number_input(
-                "Depth samples (D)",
-                min_value=64,
-                max_value=4096,
-                value=512,
-                step=64,
-                key="ing_depth_samples",
+        with tab_ingest:
+            st.subheader("Ingest Real Data (LAS logs + Production CSV)")
+            st.markdown(
+                """
+                Upload one or more LAS files to extract depth-indexed curves, then (optionally) upload a production CSV.
+                This is designed to work even if you don't know your exact schemas yet: it uses heuristics and lets you override.
+                """
             )
-        with c1:
-            depth_min = st.number_input("Depth min", value=0.0, step=50.0)
-        with c2:
-            depth_max = st.number_input("Depth max", value=3000.0, step=50.0)
 
-        st.subheader("Curve Mapping (auto-detected)")
-        target_curves = ["GR", "RT", "RHOB", "NPHI", "DT"]
-        mapped: dict[str, str | None] = {k: None for k in target_curves}
-        available_union: set[str] = set()
+            las_files = st.file_uploader("LAS files", type=["las", "LAS"], accept_multiple_files=True)
+            prod_file = st.file_uploader("Production CSV (optional)", type=["csv"], accept_multiple_files=False)
 
-        parsed = []
-        if las_files:
-            for f in las_files:
-                wid, depth, curves, available = read_las_bytes(f.getvalue(), filename_hint=f.name)
-                available_union.update(available)
-                parsed.append((wid, depth, curves, available))
-            mapped = auto_map_curves(sorted(available_union))
+            c0, c1, c2 = st.columns(3)
+            with c0:
+                depth_samples = st.number_input(
+                    "Depth samples (D)",
+                    min_value=64,
+                    max_value=4096,
+                    value=512,
+                    step=64,
+                    key="ing_depth_samples",
+                )
+            with c1:
+                depth_min = st.number_input("Depth min", value=0.0, step=50.0)
+            with c2:
+                depth_max = st.number_input("Depth max", value=3000.0, step=50.0)
 
-        map_cols = st.columns(len(target_curves))
-        overrides: dict[str, str | None] = {}
-        available_list = ["(none)"] + sorted(available_union)
-        for i, tgt in enumerate(target_curves):
-            with map_cols[i]:
-                default = mapped.get(tgt)
-                default_ix = available_list.index(default) if default in available_list else 0
-                choice = st.selectbox(tgt, options=available_list, index=default_ix)
-                overrides[tgt] = None if choice == "(none)" else choice
+            st.subheader("Curve Mapping (auto-detected)")
+            target_curves = ["GR", "RT", "RHOB", "NPHI", "DT"]
+            mapped: dict[str, str | None] = {k: None for k in target_curves}
+            available_union: set[str] = set()
 
-        interpret_volumes = st.checkbox("Production CSV values are volumes (sum monthly)", value=False)
+            parsed = []
+            if las_files:
+                for f in las_files:
+                    wid, depth, curves, available = read_las_bytes(f.getvalue(), filename_hint=f.name)
+                    available_union.update(available)
+                    parsed.append((wid, depth, curves, available))
+                mapped = auto_map_curves(sorted(available_union))
 
-        if st.button("Build model-ready dataset", type="primary", use_container_width=True):
-            if not parsed:
-                st.error("Upload at least one LAS file.")
-            else:
-                depth_grid = np.linspace(float(depth_min), float(depth_max), int(depth_samples), dtype=np.float32)
-                curve_names = tuple(target_curves)
-                well_ids = []
-                curves_arr = []
-                qc_rows = []
+            map_cols = st.columns(len(target_curves))
+            overrides: dict[str, str | None] = {}
+            available_list = ["(none)"] + sorted(available_union)
+            for i, tgt in enumerate(target_curves):
+                with map_cols[i]:
+                    default = mapped.get(tgt)
+                    default_ix = available_list.index(default) if default in available_list else 0
+                    choice = st.selectbox(tgt, options=available_list, index=default_ix)
+                    overrides[tgt] = None if choice == "(none)" else choice
 
-                for wid, depth, curves, available in parsed:
-                    well_ids.append(wid)
-                    cstack = []
-                    for tgt in target_curves:
-                        src = overrides.get(tgt)
-                        if src is None:
-                            c = np.full_like(depth_grid, np.nan, dtype=np.float32)
-                            present = False
-                        else:
-                            v = curves.get(src)
-                            if v is None:
+            interpret_volumes = st.checkbox("Production CSV values are volumes (sum monthly)", value=False)
+
+            if st.button("Build model-ready dataset", type="primary", use_container_width=True):
+                if not parsed:
+                    st.error("Upload at least one LAS file.")
+                else:
+                    depth_grid = np.linspace(float(depth_min), float(depth_max), int(depth_samples), dtype=np.float32)
+                    curve_names = tuple(target_curves)
+                    well_ids = []
+                    curves_arr = []
+                    qc_rows = []
+
+                    for wid, depth, curves, available in parsed:
+                        well_ids.append(wid)
+                        cstack = []
+                        for tgt in target_curves:
+                            src = overrides.get(tgt)
+                            if src is None:
                                 c = np.full_like(depth_grid, np.nan, dtype=np.float32)
                                 present = False
                             else:
-                                c = resample_to_grid(depth, v, depth_grid)
-                                present = True
-                        cstack.append(c)
-                        qc_rows.append({"well_id": wid, "target_curve": tgt, "source_curve": src, "present": present})
-                    curves_arr.append(np.stack(cstack, axis=0))
+                                v = curves.get(src)
+                                if v is None:
+                                    c = np.full_like(depth_grid, np.nan, dtype=np.float32)
+                                    present = False
+                                else:
+                                    c = resample_to_grid(depth, v, depth_grid)
+                                    present = True
+                            cstack.append(c)
+                            qc_rows.append(
+                                {"well_id": wid, "target_curve": tgt, "source_curve": src, "present": present}
+                            )
+                        curves_arr.append(np.stack(cstack, axis=0))
 
-                well_id_arr = np.array(well_ids, dtype=object)
-                curves_np = np.stack(curves_arr, axis=0).astype(np.float32)
+                    well_id_arr = np.array(well_ids, dtype=object)
+                    curves_np = np.stack(curves_arr, axis=0).astype(np.float32)
 
-                t = None
-                q = None
-                prod_cols_guess = None
-                if prod_file is not None:
-                    df = pd.read_csv(prod_file)
-                    prod_cols_guess = guess_prod_columns(df)
-                    t_m, per_well = to_monthly_grid(df, prod_cols_guess, interpret_as_volumes=bool(interpret_volumes))
-                    q = align_prod_to_wells(well_id_arr, t_m, per_well)
-                    t = t_m
+                    t = None
+                    q = None
+                    prod_cols_guess = None
+                    if prod_file is not None:
+                        df = pd.read_csv(prod_file)
+                        prod_cols_guess = guess_prod_columns(df)
+                        t_m, per_well = to_monthly_grid(
+                            df, prod_cols_guess, interpret_as_volumes=bool(interpret_volumes)
+                        )
+                        q = align_prod_to_wells(well_id_arr, t_m, per_well)
+                        t = t_m
 
-                ing = IngestedDataset(
-                    well_id=well_id_arr,
-                    depth_md=depth_grid,
-                    curve_names=curve_names,
-                    curves=curves_np,
-                    t=t,
-                    q=q,
+                    ing = IngestedDataset(
+                        well_id=well_id_arr,
+                        depth_md=depth_grid,
+                        curve_names=curve_names,
+                        curves=curves_np,
+                        t=t,
+                        q=q,
+                    )
+                    st.session_state["ingested"] = {
+                        "dataset": ing,
+                        "qc": pd.DataFrame(qc_rows),
+                        "prod_cols": prod_cols_guess,
+                    }
+                    st.success("Ingest complete. See QC/preview below and export as NPZ.")
+
+            ing_state = st.session_state.get("ingested")
+            if ing_state is not None:
+                ing: IngestedDataset = ing_state["dataset"]
+                st.subheader("QC Report")
+                st.dataframe(ing_state["qc"], use_container_width=True)
+                if ing_state["prod_cols"] is not None:
+                    st.subheader("Production CSV column guess")
+                    st.write(ing_state["prod_cols"])
+
+                st.subheader("Preview")
+                wsel = st.selectbox("Well", options=ing.well_id.tolist(), index=0, key="ing_well")
+                i = int(np.where(ing.well_id == wsel)[0][0])
+                fig, ax = plt.subplots(figsize=(10, 5))
+                for c, name in enumerate(ing.curve_names):
+                    ax.plot(ing.curves[i, c, :], ing.depth_md, label=name, linewidth=1.2)
+                ax.invert_yaxis()
+                ax.set_xlabel("Curve value")
+                ax.set_ylabel("Depth MD")
+                ax.set_title(f"Logs preview: {wsel}")
+                ax.grid(True, alpha=0.25)
+                ax.legend(ncol=min(5, len(ing.curve_names)))
+                fig.tight_layout()
+                st.pyplot(fig, clear_figure=True, use_container_width=True)
+
+                if ing.q is not None and ing.t is not None:
+                    fig2, ax2 = plt.subplots(figsize=(10, 4))
+                    for s, name in enumerate(ing.stream_names):
+                        ax2.plot(ing.t, ing.q[i, s, :], label=name, linewidth=2.0)
+                    ax2.set_xlabel("Month index")
+                    ax2.set_ylabel("Value")
+                    ax2.set_title("Production preview (monthly grid)")
+                    ax2.grid(True, alpha=0.25)
+                    ax2.legend()
+                    fig2.tight_layout()
+                    st.pyplot(fig2, clear_figure=True, use_container_width=True)
+
+                st.subheader("Export")
+                export_payload = {
+                    "well_id": ing.well_id,
+                    "depth_md": ing.depth_md,
+                    "curve_names": np.array(ing.curve_names, dtype=object),
+                    "curves": ing.curves,
+                }
+                if ing.t is not None and ing.q is not None:
+                    export_payload["t"] = ing.t
+                    export_payload["q"] = ing.q
+                    export_payload["stream_names"] = np.array(ing.stream_names, dtype=object)
+
+                buf = io.BytesIO()
+                np.savez_compressed(buf, **export_payload)
+                st.download_button(
+                    "Download ingested dataset NPZ",
+                    data=buf.getvalue(),
+                    file_name="ingested_dataset.npz",
+                    mime="application/octet-stream",
+                    use_container_width=True,
                 )
-                st.session_state["ingested"] = {"dataset": ing, "qc": pd.DataFrame(qc_rows), "prod_cols": prod_cols_guess}
-                st.success("Ingest complete. See QC/preview below and export as NPZ.")
-
-        ing_state = st.session_state.get("ingested")
-        if ing_state is not None:
-            ing: IngestedDataset = ing_state["dataset"]
-            st.subheader("QC Report")
-            st.dataframe(ing_state["qc"], use_container_width=True)
-            if ing_state["prod_cols"] is not None:
-                st.subheader("Production CSV column guess")
-                st.write(ing_state["prod_cols"])
-
-            st.subheader("Preview")
-            wsel = st.selectbox("Well", options=ing.well_id.tolist(), index=0, key="ing_well")
-            i = int(np.where(ing.well_id == wsel)[0][0])
-            fig, ax = plt.subplots(figsize=(10, 5))
-            for c, name in enumerate(ing.curve_names):
-                ax.plot(ing.curves[i, c, :], ing.depth_md, label=name, linewidth=1.2)
-            ax.invert_yaxis()
-            ax.set_xlabel("Curve value")
-            ax.set_ylabel("Depth MD")
-            ax.set_title(f"Logs preview: {wsel}")
-            ax.grid(True, alpha=0.25)
-            ax.legend(ncol=min(5, len(ing.curve_names)))
-            fig.tight_layout()
-            st.pyplot(fig, clear_figure=True, use_container_width=True)
-
-            if ing.q is not None and ing.t is not None:
-                fig2, ax2 = plt.subplots(figsize=(10, 4))
-                for s, name in enumerate(ing.stream_names):
-                    ax2.plot(ing.t, ing.q[i, s, :], label=name, linewidth=2.0)
-                ax2.set_xlabel("Month index")
-                ax2.set_ylabel("Value")
-                ax2.set_title("Production preview (monthly grid)")
-                ax2.grid(True, alpha=0.25)
-                ax2.legend()
-                fig2.tight_layout()
-                st.pyplot(fig2, clear_figure=True, use_container_width=True)
-
-            st.subheader("Export")
-            export_payload = {
-                "well_id": ing.well_id,
-                "depth_md": ing.depth_md,
-                "curve_names": np.array(ing.curve_names, dtype=object),
-                "curves": ing.curves,
-            }
-            if ing.t is not None and ing.q is not None:
-                export_payload["t"] = ing.t
-                export_payload["q"] = ing.q
-                export_payload["stream_names"] = np.array(ing.stream_names, dtype=object)
-
-            buf = io.BytesIO()
-            np.savez_compressed(buf, **export_payload)
-            st.download_button(
-                "Download ingested dataset NPZ",
-                data=buf.getvalue(),
-                file_name="ingested_dataset.npz",
-                mime="application/octet-stream",
-                use_container_width=True,
-            )
 
     with tab_synth:
         st.subheader("Generate Synthetic Dataset")
@@ -510,7 +556,8 @@ def main() -> None:
                 Compare:
                 - **Arps baseline**: fit decline parameters on the history window, forecast the future.
                 - **AI prior**: predict decline parameters from logs only (no history fit).
-                - **AI hybrid**: Arps fit on history, regularized toward the AI prior via **λ**.
+                - **AI hybrid**: Arps fit on history, regularized toward the AI prior via **lambda**.
+                - **Tabular prior/hybrid** (synthetic): engineered log statistics -> params, with the same hybrid calibration.
                 """
             )
             if not is_synth:
@@ -537,21 +584,52 @@ def main() -> None:
                 epochs = st.number_input("AI epochs", min_value=1, max_value=200, value=25, step=5)
             with c3:
                 lambda_reg = st.number_input(
-                    "Hybrid λ (prior weight)", min_value=0.0, max_value=50.0, value=1.0, step=0.5
+                    "Hybrid lambda (prior weight)", min_value=0.0, max_value=50.0, value=1.0, step=0.5
                 )
 
-            c4, c5 = st.columns(2)
+            c4, c5, c6 = st.columns(3)
             with c4:
                 use_holdout = st.checkbox("Use holdout wells (recommended)", value=True)
             with c5:
                 train_frac = st.slider("Train fraction", min_value=0.5, max_value=0.95, value=0.8, step=0.05)
+            with c6:
+                forecast_months_ui = st.number_input(
+                    "Forecast months (0=all)",
+                    min_value=0,
+                    max_value=int(ds.t.size),
+                    value=0,
+                    step=6,
+                )
 
-            run_arps = st.button("Run Arps baseline (history fit)", use_container_width=True)
-            run_ai = st.button(
-                "Train AI (logs→params) + run hybrid",
+            st.subheader("Optional baselines")
+            tabular_enabled = st.checkbox("Enable tabular baseline (engineered log stats)", value=True)
+            t0, t1, t2, t3 = st.columns(4)
+            with t0:
+                tab_max_iter = st.number_input("Tabular max_iter", min_value=50, max_value=2000, value=250, step=50)
+            with t1:
+                tab_max_depth = st.number_input("Tabular max_depth", min_value=2, max_value=20, value=6, step=1)
+            with t2:
+                tab_lr = st.number_input("Tabular learning_rate", min_value=0.01, max_value=0.5, value=0.08, step=0.01)
+            with t3:
+                tab_l2 = st.number_input("Tabular L2", min_value=0.0, max_value=10.0, value=0.0, step=0.1)
+
+            forecast_months = None if int(forecast_months_ui) <= 0 else int(forecast_months_ui)
+
+            run_full = st.button(
+                "Run full benchmark (Arps + AI prior + hybrid)",
                 type="primary",
                 use_container_width=True,
                 disabled=not is_synth,
+            )
+            run_arps = st.button("Run Arps baseline (history fit)", use_container_width=True)
+
+            has_prod = getattr(ds, "q", None) is not None and getattr(ds, "t", None) is not None
+            ai_trainable = bool(is_synth or has_prod)
+            run_ai = st.button(
+                "Train AI (logs->params) + run hybrid",
+                type="primary",
+                use_container_width=True,
+                disabled=not ai_trainable,
             )
 
             h = int(history_months)
@@ -568,48 +646,181 @@ def main() -> None:
                 eval_idx = np.arange(n_eval, dtype=np.int64)
                 val_idx = eval_idx
 
+            if run_full and is_synth:
+                started = time.perf_counter()
+                cfg = SyntheticBenchmarkConfig(
+                    split_seed=int(split_seed),
+                    train_seed=int(split_seed),
+                    train_frac=float(train_frac) if use_holdout else 1.0,
+                    history_months=int(history_months),
+                    forecast_months=forecast_months,
+                    epochs=int(epochs),
+                    batch_size=32,
+                    lr=1e-3,
+                    weight_decay=1e-4,
+                    width=64,
+                    dropout_p=0.1,
+                    lambda_reg=float(lambda_reg),
+                    device="cpu",
+                    tabular_enabled=bool(tabular_enabled),
+                    tabular=TabularBaselineConfig(
+                        max_depth=int(tab_max_depth),
+                        learning_rate=float(tab_lr),
+                        max_iter=int(tab_max_iter),
+                        l2_regularization=float(tab_l2),
+                        random_state=int(split_seed),
+                    ),
+                )
+
+                if use_holdout:
+                    train_idx_full, val_idx_full = train_idx, val_idx
+                else:
+                    # "No holdout": train on all wells, evaluate on the first n_eval wells.
+                    train_idx_full = np.arange(int(ds.well_id.size), dtype=np.int64)
+                    val_idx_full = np.arange(int(ds.well_id.size), dtype=np.int64)
+
+                with st.spinner("Running full synthetic benchmark..."):
+                    bench = run_synthetic_benchmark(
+                        ds,
+                        config=cfg,
+                        max_eval_wells=int(n_eval),
+                        train_idx=train_idx_full,
+                        val_idx=val_idx_full,
+                    )
+
+                # Store Arps baseline results (same shape as previous UI state)
+                st.session_state["arps_baseline"] = {
+                    "history_months": int(history_months),
+                    "forecast_months": forecast_months,
+                    "eval_idx": bench.eval_idx,
+                    "train_idx": bench.train_idx,
+                    "val_idx": bench.val_idx,
+                    "preds": bench.arps.q_pred,
+                    "metrics": bench.arps.metrics,
+                    "meta": {
+                        "method": "arps_fit",
+                        "device": "cpu",
+                        "split_seed": int(split_seed),
+                        "train_frac": float(train_frac) if use_holdout else 1.0,
+                        "history_months": int(history_months),
+                        "forecast_months": forecast_months,
+                        "n_eval": int(bench.eval_idx.size),
+                        "runtime_sec": float(time.perf_counter() - started),
+                    },
+                }
+
+                # Store AI prior + hybrid
+                prior_df = bench.prior.metrics.rename(columns={"rmse": "rmse_prior", "mae": "mae_prior"})
+                hybrid_df = bench.hybrid.metrics.rename(columns={"rmse": "rmse_hybrid", "mae": "mae_hybrid"})
+                ai_metrics = prior_df.merge(hybrid_df, on=["well_id", "stream"], how="inner")
+
+                q_tab_prior = None
+                q_tab_hybrid = None
+                tab_prior_params = None
+                tab_prior = getattr(bench, "tabular_prior", None)
+                tab_hybrid = getattr(bench, "tabular_hybrid", None)
+                tab_params = getattr(bench, "tabular_prior_params", None)
+                if tab_prior is not None and tab_hybrid is not None and tab_params is not None:
+                    tab_p = tab_prior.metrics.rename(columns={"rmse": "rmse_tabular_prior", "mae": "mae_tabular_prior"})
+                    tab_h = tab_hybrid.metrics.rename(
+                        columns={"rmse": "rmse_tabular_hybrid", "mae": "mae_tabular_hybrid"}
+                    )
+                    ai_metrics = ai_metrics.merge(tab_p, on=["well_id", "stream"], how="inner").merge(
+                        tab_h, on=["well_id", "stream"], how="inner"
+                    )
+                    q_tab_prior = tab_prior.q_pred
+                    q_tab_hybrid = tab_hybrid.q_pred
+                    tab_prior_params = tab_params
+
+                st.session_state["ai_baseline"] = {
+                    "history_months": int(history_months),
+                    "forecast_months": forecast_months,
+                    "eval_idx": bench.eval_idx,
+                    "train_idx": bench.train_idx,
+                    "val_idx": bench.val_idx,
+                    "prior_params": bench.prior_params,
+                    "q_prior": bench.prior.q_pred,
+                    "q_hybrid": bench.hybrid.q_pred,
+                    "tabular_prior_params": tab_prior_params,
+                    "q_tabular_prior": q_tab_prior,
+                    "q_tabular_hybrid": q_tab_hybrid,
+                    "metrics": ai_metrics,
+                    "model": bench.model,
+                    "normalizer": bench.normalizer,
+                    "meta": {
+                        "method": "ai_prior_and_hybrid",
+                        "label_source": "synthetic_true_params",
+                        "device": "cpu",
+                        "split_seed": int(split_seed),
+                        "train_frac": float(train_frac) if use_holdout else 1.0,
+                        "history_months": int(history_months),
+                        "forecast_months": forecast_months,
+                        "epochs": int(epochs),
+                        "lambda_reg": float(lambda_reg),
+                        "n_eval": int(bench.eval_idx.size),
+                        "runtime_sec": float(time.perf_counter() - started),
+                    },
+                }
+
+                st.success("Full synthetic benchmark complete.")
+
             if run_arps:
                 started = time.perf_counter()
                 h = int(history_months)
                 rows = []
 
-                preds = np.zeros((eval_idx.size, len(ds.stream_names), t.size), dtype=np.float32)
+                if is_synth:
+                    arps_res = forecast_arps_fit(
+                        ds,
+                        eval_idx,
+                        history_months=h,
+                        forecast_months=forecast_months,
+                    )
+                    preds = arps_res.q_pred
+                    metrics_df = arps_res.metrics
+                else:
+                    preds = np.zeros((eval_idx.size, len(ds.stream_names), t.size), dtype=np.float32)
 
-                progress = st.progress(0)
-                total = max(1, int(eval_idx.size) * len(ds.stream_names))
-                done = 0
+                    progress = st.progress(0)
+                    total = max(1, int(eval_idx.size) * len(ds.stream_names))
+                    done = 0
 
-                for j, i in enumerate(eval_idx.tolist()):
-                    for s in range(len(ds.stream_names)):
-                        q_obs = ds.q[i, s, :]
-                        params = fit_arps_params_ls(t[:h], q_obs[:h])
-                        q_hat = forecast_arps(t, params)
-                        preds[j, s, :] = q_hat
+                    for j, i in enumerate(eval_idx.tolist()):
+                        for s in range(len(ds.stream_names)):
+                            q_obs = ds.q[i, s, :]
+                            params = fit_arps_params_ls(t[:h], q_obs[:h])
+                            q_hat = forecast_arps(t, params)
+                            preds[j, s, :] = q_hat
 
-                        rows.append(
-                            {
-                                "well_id": ds.well_id[i],
-                                "stream": ds.stream_names[s],
-                                "rmse": rmse(q_obs[h:], q_hat[h:]),
-                                "mae": mae(q_obs[h:], q_hat[h:]),
-                            }
-                        )
-                        done += 1
-                        progress.progress(min(done / total, 1.0))
+                            sl = slice(h, t.size) if forecast_months is None else slice(h, min(t.size, h + int(forecast_months)))
+                            rows.append(
+                                {
+                                    "well_id": ds.well_id[i],
+                                    "stream": ds.stream_names[s],
+                                    "rmse": rmse(q_obs[sl], q_hat[sl]),
+                                    "mae": mae(q_obs[sl], q_hat[sl]),
+                                }
+                            )
+                            done += 1
+                            progress.progress(min(done / total, 1.0))
+
+                    metrics_df = pd.DataFrame(rows)
 
                 st.session_state["arps_baseline"] = {
                     "history_months": h,
+                    "forecast_months": forecast_months,
                     "eval_idx": eval_idx,
                     "train_idx": train_idx,
                     "val_idx": val_idx,
                     "preds": preds,
-                    "metrics": pd.DataFrame(rows),
+                    "metrics": metrics_df,
                     "meta": {
                         "method": "arps_fit",
                         "device": "cpu",
                         "split_seed": int(split_seed),
                         "train_frac": float(train_frac) if use_holdout else 1.0,
                         "history_months": int(h),
+                        "forecast_months": forecast_months,
                         "n_eval": int(eval_idx.size),
                         "runtime_sec": float(time.perf_counter() - started),
                     },
@@ -617,12 +828,51 @@ def main() -> None:
                 st.success("Arps baseline complete.")
 
             if run_ai:
+                if getattr(ds, "q", None) is None or getattr(ds, "t", None) is None:
+                    st.error("This dataset has no production array; AI hybrid requires production.")
+                    st.stop()
+
                 started = time.perf_counter()
-                with st.spinner("Training AI model (CNN logs→(qi,Di,b))..."):
+                ds_ai: SyntheticDataset | None = ds if isinstance(ds, SyntheticDataset) else None
+                if ds_ai is None:
+                    with st.spinner("Fitting Arps parameters for training labels (pseudo-labels)..."):
+                        decline_params = _fit_decline_param_labels_from_production(ds.t, ds.q)
+                        valid = np.isfinite(decline_params).all(axis=(1, 2))
+                        valid_idx = np.where(valid)[0].astype(np.int64)
+
+                    if valid_idx.size < 10:
+                        st.error(
+                            "Not enough wells with complete production streams to train AI. "
+                            "Ensure oil/gas/water columns exist and have sufficient data."
+                        )
+                        st.stop()
+
+                    train_idx_ai = np.intersect1d(train_idx, valid_idx, assume_unique=False)
+                    val_idx_ai = np.intersect1d(val_idx, valid_idx, assume_unique=False)
+                    if train_idx_ai.size < 5 or val_idx_ai.size < 3:
+                        st.error("Not enough valid wells in train/val split to train AI.")
+                        st.stop()
+
+                    ds_ai = SyntheticDataset(
+                        well_id=np.asarray(ds.well_id, dtype=object),
+                        depth_md=np.asarray(ds.depth_md, dtype=np.float32),
+                        curve_names=tuple(ds.curve_names),
+                        curves=np.asarray(ds.curves, dtype=np.float32),
+                        xy=np.zeros((int(ds.well_id.size), 2), dtype=np.float32),
+                        t=np.asarray(ds.t, dtype=np.float32),
+                        q=np.asarray(ds.q, dtype=np.float32),
+                        stream_names=tuple(ds.stream_names),
+                        decline_params=decline_params.astype(np.float32),
+                    )
+                else:
+                    train_idx_ai = train_idx
+                    val_idx_ai = val_idx
+
+                with st.spinner("Training AI model (CNN logs->(qi,Di,b))..."):
                     out = train_cnn_param_model(
-                        ds,
-                        train_idx=train_idx,
-                        val_idx=val_idx,
+                        ds_ai,
+                        train_idx=train_idx_ai,
+                        val_idx=val_idx_ai,
                         config=TrainConfig(epochs=int(epochs), batch_size=32, lr=1e-3, device="cpu"),
                     )
                     model = out["model"]
@@ -633,20 +883,20 @@ def main() -> None:
 
                 model.eval()
                 with torch.no_grad():
-                    x = torch.from_numpy(normalizer.transform(ds.curves[eval_idx])).to(dtype=torch.float32)
+                    x = torch.from_numpy(normalizer.transform(ds_ai.curves[eval_idx])).to(dtype=torch.float32)
                     prior_params = model(x).cpu().numpy().astype(np.float32)  # (n_eval,S,3)
 
                 # Prior-only forecast (no history)
                 q_prior = arps_rate_np(t, prior_params[:, :, 0], prior_params[:, :, 1], prior_params[:, :, 2])
 
-                q_hybrid = np.zeros((eval_idx.size, len(ds.stream_names), t.size), dtype=np.float32)
+                q_hybrid = np.zeros((eval_idx.size, len(ds_ai.stream_names), t.size), dtype=np.float32)
                 rows = []
                 progress = st.progress(0)
-                total = max(1, int(eval_idx.size) * len(ds.stream_names))
+                total = max(1, int(eval_idx.size) * len(ds_ai.stream_names))
                 done = 0
                 for j, i in enumerate(eval_idx.tolist()):
-                    for s in range(len(ds.stream_names)):
-                        q_obs = ds.q[i, s, :]
+                    for s in range(len(ds_ai.stream_names)):
+                        q_obs = ds_ai.q[i, s, :]
                         p = ArpsParams(
                             qi=float(prior_params[j, s, 0]),
                             di=float(prior_params[j, s, 1]),
@@ -656,14 +906,19 @@ def main() -> None:
                         q_hat = forecast_arps(t, ph)
                         q_hybrid[j, s, :] = q_hat
 
+                        sl = (
+                            slice(h, t.size)
+                            if forecast_months is None
+                            else slice(h, min(t.size, h + int(forecast_months)))
+                        )
                         rows.append(
                             {
-                                "well_id": ds.well_id[i],
-                                "stream": ds.stream_names[s],
-                                "rmse_prior": rmse(q_obs[h:], q_prior[j, s, h:]),
-                                "mae_prior": mae(q_obs[h:], q_prior[j, s, h:]),
-                                "rmse_hybrid": rmse(q_obs[h:], q_hat[h:]),
-                                "mae_hybrid": mae(q_obs[h:], q_hat[h:]),
+                                "well_id": ds_ai.well_id[i],
+                                "stream": ds_ai.stream_names[s],
+                                "rmse_prior": rmse(q_obs[sl], q_prior[j, s, sl]),
+                                "mae_prior": mae(q_obs[sl], q_prior[j, s, sl]),
+                                "rmse_hybrid": rmse(q_obs[sl], q_hat[sl]),
+                                "mae_hybrid": mae(q_obs[sl], q_hat[sl]),
                             }
                         )
                         done += 1
@@ -671,9 +926,10 @@ def main() -> None:
 
                 st.session_state["ai_baseline"] = {
                     "history_months": h,
+                    "forecast_months": forecast_months,
                     "eval_idx": eval_idx,
-                    "train_idx": train_idx,
-                    "val_idx": val_idx,
+                    "train_idx": np.asarray(out["train_idx"], dtype=np.int64),
+                    "val_idx": np.asarray(out["val_idx"], dtype=np.int64),
                     "prior_params": prior_params,
                     "q_prior": q_prior,
                     "q_hybrid": q_hybrid,
@@ -682,10 +938,12 @@ def main() -> None:
                     "normalizer": normalizer,
                     "meta": {
                         "method": "ai_prior_and_hybrid",
+                        "label_source": ("synthetic_true_params" if isinstance(ds, SyntheticDataset) else "arps_fit_pseudo_labels"),
                         "device": "cpu",
                         "split_seed": int(split_seed),
                         "train_frac": float(train_frac) if use_holdout else 1.0,
                         "history_months": int(h),
+                        "forecast_months": forecast_months,
                         "epochs": int(epochs),
                         "lambda_reg": float(lambda_reg),
                         "n_eval": int(eval_idx.size),
@@ -788,12 +1046,8 @@ def main() -> None:
                     st.caption(f"Run meta: `{meta}`")
                 st.subheader("AI Prior + Hybrid Metrics (forecast window only)")
                 m: pd.DataFrame = ai_result["metrics"]
-                st.dataframe(
-                    m.groupby("stream")[["rmse_prior", "mae_prior", "rmse_hybrid", "mae_hybrid"]].agg(
-                        ["mean", "median"]
-                    ),
-                    use_container_width=True,
-                )
+                metric_cols = [c for c in m.columns if c.startswith(("rmse_", "mae_"))]
+                st.dataframe(m.groupby("stream")[metric_cols].agg(["mean", "median"]), use_container_width=True)
                 st.download_button(
                     "Download AI/Hybrid metrics CSV",
                     data=m.to_csv(index=False).encode("utf-8"),
@@ -803,7 +1057,7 @@ def main() -> None:
                 )
 
                 if result is not None:
-                    st.subheader("Arps vs AI (Prior/Hybrid) — Direct Comparison")
+                    st.subheader("Arps vs AI (Prior/Hybrid) - Direct Comparison")
 
                     arps_m = result["metrics"].copy()
                     arps_m = arps_m.rename(columns={"rmse": "rmse_arps", "mae": "mae_arps"})
@@ -820,6 +1074,11 @@ def main() -> None:
                     comp["mae_hybrid_minus_arps"] = comp["mae_hybrid"] - comp["mae_arps"]
                     comp["rmse_hybrid_minus_prior"] = comp["rmse_hybrid"] - comp["rmse_prior"]
                     comp["mae_hybrid_minus_prior"] = comp["mae_hybrid"] - comp["mae_prior"]
+                    if "rmse_tabular_hybrid" in comp.columns:
+                        comp["rmse_tabular_hybrid_minus_arps"] = comp["rmse_tabular_hybrid"] - comp["rmse_arps"]
+                        comp["rmse_tabular_hybrid_minus_tabular_prior"] = (
+                            comp["rmse_tabular_hybrid"] - comp["rmse_tabular_prior"]
+                        )
 
                     st.download_button(
                         "Download comparison CSV",
@@ -849,8 +1108,12 @@ def main() -> None:
                         axes = [axes]
                     for ax, stream in zip(axes, streams, strict=False):
                         sub = comp[comp["stream"] == stream]
+                        labels = ["Arps", "CNN prior", "CNN hybrid"]
                         data = [sub["rmse_arps"].values, sub["rmse_prior"].values, sub["rmse_hybrid"].values]
-                        ax.boxplot(data, tick_labels=["Arps", "AI prior", "AI hybrid"], showfliers=False)
+                        if "rmse_tabular_prior" in sub.columns and "rmse_tabular_hybrid" in sub.columns:
+                            labels += ["Tab prior", "Tab hybrid"]
+                            data += [sub["rmse_tabular_prior"].values, sub["rmse_tabular_hybrid"].values]
+                        ax.boxplot(data, tick_labels=labels, showfliers=False)
                         ax.set_title(f"{stream} RMSE")
                         ax.grid(True, alpha=0.25)
                     axes[0].set_ylabel("RMSE (forecast window)")
@@ -872,7 +1135,11 @@ def main() -> None:
                     "use_holdout": bool(use_holdout),
                     "train_frac": float(train_frac),
                     "history_months": int(ai_result["history_months"]),
+                    "forecast_months": ai_result.get("forecast_months"),
                     "epochs": int(epochs),
+                    "width": 64,
+                    "dropout_p": 0.1,
+                    "weight_decay": 1e-4,
                     "lambda_reg": float(lambda_reg),
                 }
                 split = {
@@ -881,30 +1148,45 @@ def main() -> None:
                     "eval_idx": np.asarray(ai_result["eval_idx"]).astype(int).tolist(),
                 }
 
-                # Save the latest comparison if available
-                bundle_files: dict[str, bytes] = {
-                    "config.json": _json_bytes(cfg),
-                    "split.json": _json_bytes(split),
-                    "ai_hybrid_metrics.csv": m.to_csv(index=False).encode("utf-8"),
-                }
+                bundle_files: dict[str, bytes] = {}
+                bundle_files["ai_hybrid_metrics.csv"] = m.to_csv(index=False).encode("utf-8")
                 if result is not None:
                     bundle_files["arps_metrics.csv"] = result["metrics"].to_csv(index=False).encode("utf-8")
 
-                # Predictions for eval wells
-                q_true = ds.q[ai_result["eval_idx"]]
-                bundle_files["predictions.npz"] = _predictions_npz_bytes(
-                    eval_idx=np.asarray(ai_result["eval_idx"], dtype=np.int64),
-                    q_true=q_true,
-                    q_arps=(result["preds"] if result is not None else None),
-                    q_prior=ai_result["q_prior"],
-                    q_hybrid=ai_result["q_hybrid"],
-                    prior_params=ai_result["prior_params"],
-                )
-
-                # Add normalizer and (optional) model weights
-                bundle_files["normalizer.npz"] = _normalizer_npz_bytes(ai_result["normalizer"])
-                if include_weights:
-                    bundle_files["model_state.pt"] = _model_state_bytes(ai_result["model"])
+                if is_synth and isinstance(ds, SyntheticDataset):
+                    core = build_synthetic_run_bundle_files(
+                        ds=ds,
+                        config=cfg,
+                        split=split,
+                        eval_idx=np.asarray(ai_result["eval_idx"], dtype=np.int64),
+                        q_arps=(result["preds"] if result is not None else None),
+                        q_prior=np.asarray(ai_result["q_prior"], dtype=np.float32),
+                        q_hybrid=np.asarray(ai_result["q_hybrid"], dtype=np.float32),
+                        prior_params=np.asarray(ai_result["prior_params"], dtype=np.float32),
+                        q_tabular_prior=(
+                            None
+                            if ai_result.get("q_tabular_prior") is None
+                            else np.asarray(ai_result["q_tabular_prior"], dtype=np.float32)
+                        ),
+                        q_tabular_hybrid=(
+                            None
+                            if ai_result.get("q_tabular_hybrid") is None
+                            else np.asarray(ai_result["q_tabular_hybrid"], dtype=np.float32)
+                        ),
+                        tabular_prior_params=(
+                            None
+                            if ai_result.get("tabular_prior_params") is None
+                            else np.asarray(ai_result["tabular_prior_params"], dtype=np.float32)
+                        ),
+                        normalizer=ai_result["normalizer"],
+                        model=(ai_result["model"] if include_weights else None),
+                        include_weights=bool(include_weights),
+                        economics_cfg=EconomicsConfig(),
+                    )
+                    bundle_files.update(core)
+                else:
+                    bundle_files["config.json"] = _json_bytes(cfg)
+                    bundle_files["split.json"] = _json_bytes(split)
 
                 if include_unc:
                     unc = st.session_state.get("uncertainty")
@@ -921,6 +1203,8 @@ def main() -> None:
                         # also include coverage
                         cover_rows = []
                         hh = int(unc.get("history_months", int(ai_result["history_months"])))
+                        fm = ai_result.get("forecast_months")
+                        end = int(ds.t.size) if fm is None else min(int(ds.t.size), hh + int(fm))
                         eval_idx_arr = np.asarray(ai_result["eval_idx"], dtype=np.int64)
                         for s, stream in enumerate(ds.stream_names):
                             y = ds.q[eval_idx_arr, s, :]
@@ -930,7 +1214,9 @@ def main() -> None:
                                 {
                                     "stream": stream,
                                     "coverage_all": interval_coverage(y, lo, hi),
-                                    "coverage_forecast": interval_coverage(y[:, hh:], lo[:, hh:], hi[:, hh:]),
+                                    "coverage_forecast": interval_coverage(
+                                        y[:, hh:end], lo[:, hh:end], hi[:, hh:end]
+                                    ),
                                 }
                             )
                         cover_df = pd.DataFrame(cover_rows)
@@ -954,6 +1240,8 @@ def main() -> None:
                 eval_idx = ai_result["eval_idx"]
                 j = int(np.where(eval_idx == global_i)[0][0])
                 h = int(ai_result["history_months"])
+                fm = ai_result.get("forecast_months")
+                end = int(ds.t.size) if fm is None else min(int(ds.t.size), h + int(fm))
 
                 fig, ax = plt.subplots(figsize=(10, 4))
                 for s, name in enumerate(ds.stream_names):
@@ -984,12 +1272,33 @@ def main() -> None:
                             label=f"{name} ai-hybrid",
                             linewidth=1.6,
                         )
+                        if ai_result.get("q_tabular_prior") is not None:
+                            ax.plot(
+                                ds.t,
+                                ai_result["q_tabular_prior"][j, s, :],
+                                linestyle=":",
+                                alpha=0.7,
+                                label=f"{name} tab-prior",
+                                linewidth=1.2,
+                            )
+                        if ai_result.get("q_tabular_hybrid") is not None:
+                            ax.plot(
+                                ds.t,
+                                ai_result["q_tabular_hybrid"][j, s, :],
+                                linestyle="-.",
+                                alpha=0.7,
+                                label=f"{name} tab-hybrid",
+                                linewidth=1.2,
+                            )
                 ax.axvline(h, color="k", alpha=0.25)
+                ax.axvline(end, color="k", alpha=0.15)
+                ax.axvspan(h, end, color="k", alpha=0.04)
                 ax.set_xlabel("Month")
                 ax.set_ylabel("Rate")
-                ax.set_title(f"Arps fit on first {h} months (vertical line)")
+                ax.set_title(f"History window ends at {h} months; forecast window ends at {end} months")
                 ax.grid(True, alpha=0.3)
                 ax.legend(ncol=2)
+                ax.set_xlim(0, end)
                 fig.tight_layout()
                 st.pyplot(fig, clear_figure=True, use_container_width=True)
 
@@ -1144,7 +1453,7 @@ def main() -> None:
                 - Holdout-well evaluation + downloadable run bundles (ZIP)
                 - Uncertainty: MC Dropout fan charts + coverage (synthetic)
                 - Economics: EUR/NPV comparisons (synthetic)
-                - Ingest: LAS logs + optional production CSV → model-ready NPZ
+                - Ingest: LAS logs + optional production CSV -> model-ready NPZ
                 """
             )
 
@@ -1243,9 +1552,11 @@ def main() -> None:
                 eval_idx = unc["eval_idx"]
                 wells = ds.well_id[eval_idx]
 
-                st.subheader("Calibration (P10–P90 coverage)")
+                st.subheader("Calibration (P10-P90 coverage)")
                 # coverage on full timeline and forecast-only
                 h = int(unc["history_months"])
+                fm = ai_result.get("forecast_months") if ai_result is not None else None
+                end = int(ds.t.size) if fm is None else min(int(ds.t.size), h + int(fm))
                 cover_rows = []
                 for s, stream in enumerate(ds.stream_names):
                     y = ds.q[eval_idx, s, :]
@@ -1255,7 +1566,7 @@ def main() -> None:
                         {
                             "stream": stream,
                             "coverage_all": interval_coverage(y, lo, hi),
-                            "coverage_forecast": interval_coverage(y[:, h:], lo[:, h:], hi[:, h:]),
+                            "coverage_forecast": interval_coverage(y[:, h:end], lo[:, h:end], hi[:, h:end]),
                         }
                     )
                 cover_df = pd.DataFrame(cover_rows)
@@ -1283,7 +1594,7 @@ def main() -> None:
                         unc["q_p10"][j, s, :],
                         unc["q_p90"][j, s, :],
                         alpha=0.18,
-                        label=f"{stream} p10–p90",
+                        label=f"{stream} p10-p90",
                     )
                 ax.axvline(h, color="k", alpha=0.25)
                 ax.set_xlabel("Month")

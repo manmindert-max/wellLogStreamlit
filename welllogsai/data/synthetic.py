@@ -218,7 +218,7 @@ def generate_synthetic_dataset(
     q_noisy = q_clean * (1.0 + noise)
     q_noisy = np.clip(q_noisy, 0.0, None).astype(np.float32)
 
-    # Simulate rare shut-in months: 1–3 random windows per well
+    # Simulate rare shut-in months: 1-3 random windows per well
     for i in range(n_wells):
         n_windows = rng.integers(0, 3)
         for _ in range(int(n_windows)):
